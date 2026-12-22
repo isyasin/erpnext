@@ -7,7 +7,7 @@ import frappe
 from frappe import _, bold
 from frappe.core.doctype.file.utils import find_file_by_url
 from frappe.model.document import Document
-from frappe.utils import cint, flt, sbool
+from frappe.utils import cint, flt, get_link_to_form, sbool
 from frappe.utils.background_jobs import is_job_enqueued
 
 from erpnext.manufacturing.doctype.bom_creator.bom_csv_file import read_bom_csv_file
@@ -85,6 +85,7 @@ class BOMCreator(Document):
 	# end: auto-generated types
 
 	def validate(self):
+		self.reset_parts_with_changed_item()
 		if self.has_value_changed("design_file") and self.design_file:
 			self.import_design_file()
 
@@ -94,6 +95,7 @@ class BOMCreator(Document):
 		self.validate_part_models()
 		self.validate_existing_boms()
 		self.validate_finished_good()
+		self.validate_operations_enabled_in_manufacturing_settings()
 		OperationPlan(self).validate()
 		self.set_revision_changes()
 		MaterialCost(self).set_costs()
@@ -110,8 +112,10 @@ class BOMCreator(Document):
 		self.validate_cad_parts_unchanged()
 		self.validate_finished_good()
 		self.set_part_structure()
+		self.reset_parts_with_changed_item()
 		self.validate_part_models()
 		self.validate_existing_boms()
+		self.validate_operations_enabled_in_manufacturing_settings()
 		OperationPlan(self).validate()
 		self.set_revision_changes()
 		MaterialCost(self).set_costs()
@@ -183,6 +187,37 @@ class BOMCreator(Document):
 					).format(row.idx, bold(row.item_code), bold(row.operation)),
 					title=_("Routing Required"),
 				)
+
+	def validate_operations_enabled_in_manufacturing_settings(self):
+		label = self.get_operations_field_label()
+		if not label or frappe.get_single_value("Manufacturing Settings", "enable_operations_and_job_cards"):
+			return
+
+		doc_before_save = self.get_doc_before_save()
+		if doc_before_save and doc_before_save.get_operations_field_label():
+			return
+
+		frappe.throw(
+			_("Cannot use {0} as {1} is disabled in {2}").format(
+				bold(label),
+				bold(_("Enable Operations & Job Cards")),
+				get_link_to_form("Manufacturing Settings", "Manufacturing Settings"),
+			),
+			title=_("Operations Not Enabled"),
+		)
+
+	def get_operations_field_label(self) -> str | None:
+		if self.is_phantom:
+			return None
+
+		if self.track_semi_finished_goods:
+			return self.meta.get_translated_label("track_semi_finished_goods")
+
+		if self.routing:
+			return self.meta.get_translated_label("routing")
+
+		if any(row.operation for row in self.items):
+			return frappe.get_meta("BOM Creator Item").get_translated_label("operation")
 
 	def import_design_file(self):
 		design = read_design_file(self.design_file)
@@ -283,6 +318,18 @@ class BOMCreator(Document):
 
 			if row.placements and not isinstance(frappe.parse_json(row.placements), list):
 				frappe.throw(_("Row #{0}: the placements in the model are not valid.").format(row.idx))
+
+	def reset_parts_with_changed_item(self):
+		"""Parts whose item changed since the last save drop the conversion factor and BOM carried over from the old item."""
+		for row in self.items:
+			saved = row.get_doc_before_save()
+			if not saved or saved.item_code == row.item_code:
+				continue
+
+			if row.uom == saved.uom and flt(row.conversion_factor) == flt(saved.conversion_factor):
+				row.conversion_factor = 0
+			if row.bom_no == saved.bom_no:
+				row.bom_no = None
 
 	def validate_existing_boms(self):
 		rows = [

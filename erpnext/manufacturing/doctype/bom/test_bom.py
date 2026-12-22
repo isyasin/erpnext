@@ -3,6 +3,7 @@
 
 
 from collections import deque
+from contextlib import contextmanager
 from functools import partial
 
 import frappe
@@ -971,6 +972,41 @@ class TestBOM(ERPNextTestSuite):
 		bom.delete()
 
 	@timeout
+	def test_new_bom_with_operations_needs_operations_enabled(self):
+		bom_with_operations = get_bom_with_operations()
+		new_bom = frappe.copy_doc(bom_with_operations)
+		new_bom.docstatus = 0
+		bom_without_operations = frappe.copy_doc(bom_with_operations)
+		bom_without_operations.docstatus = 0
+		bom_without_operations.with_operations = 0
+
+		with operations_and_job_cards_disabled():
+			with self.assertRaisesRegex(frappe.ValidationError, "Enable Operations & Job Cards"):
+				new_bom.insert()
+
+			bom_without_operations.insert()
+
+		self.assertFalse(bom_without_operations.operations)
+
+	@timeout
+	def test_existing_bom_with_operations_saves_after_operations_disabled(self):
+		draft = frappe.copy_doc(get_bom_with_operations())
+		draft.docstatus = 0
+		draft.insert()
+
+		with operations_and_job_cards_disabled():
+			draft.save()
+			self.assertTrue(draft.operations)
+
+			draft.with_operations = 0
+			draft.save()
+			self.assertFalse(draft.operations)
+
+			draft.with_operations = 1
+			with self.assertRaisesRegex(frappe.ValidationError, "Enable Operations & Job Cards"):
+				draft.save()
+
+	@timeout
 	def test_bom_name_length(self):
 		"""test >140 char names"""
 		bom_tree = {"x" * 140: {" ".join(["abc"] * 35): {}}}
@@ -1621,6 +1657,50 @@ class TestBOM(ERPNextTestSuite):
 			[(row.operation, row.time_in_mins) for row in bom.operations], [("_Test Operation 1", 45)]
 		)
 
+	def test_routing_change_replaces_operations(self):
+		from erpnext.manufacturing.doctype.production_plan.test_production_plan import make_bom
+		from erpnext.manufacturing.doctype.routing.test_routing import create_routing
+
+		first, second = (
+			create_routing(
+				routing_name=f"_Test BOM Routing Change {mins}",
+				operations=[
+					{
+						"operation": "_Test Operation 1",
+						"workstation": "_Test Workstation 1",
+						"time_in_mins": mins,
+					}
+				],
+			)
+			for mins in (45, 90)
+		)
+		bom = make_bom(
+			item="_Test FG Item",
+			raw_materials=["_Test Item"],
+			routing=first.name,
+			with_operations=1,
+			do_not_submit=True,
+		)
+		bom.operations[0].hour_rate = 100 / 3
+		bom.save()
+
+		# more decimals than stored and a number sent as a string are not edits
+		bom.routing = second.name
+		bom.operations[0].time_in_mins = "45"
+		bom.track_semi_finished_goods = 1
+		bom.save()
+
+		self.assertEqual(
+			[(row.time_in_mins, row.finished_good, row.is_final_finished_good) for row in bom.operations],
+			[(90, "_Test FG Item", 1)],
+		)
+
+		bom.routing = first.name
+		bom.operations[0].time_in_mins = 30
+		bom.save()
+
+		self.assertEqual([row.time_in_mins for row in bom.operations], [30])
+
 	def test_update_cost_without_save_writes_nothing(self):
 		import json
 
@@ -2087,6 +2167,55 @@ class TestBOM(ERPNextTestSuite):
 		detail = bom.get_bom_material_detail({"item_code": rm_item, "qty": 1, "fetch_rate": True})
 		self.assertEqual(detail["rate"], 10)
 
+	def test_conversion_factor_follows_changed_uom(self):
+		rm = make_item(
+			properties={
+				"is_stock_item": 1,
+				"valuation_rate": 10,
+				"stock_uom": "Nos",
+				"uoms": [{"uom": "Nos", "conversion_factor": 1}, {"uom": "Box", "conversion_factor": 12}],
+			}
+		).name
+		bom = frappe.get_doc(
+			{
+				"doctype": "BOM",
+				"item": make_item(properties={"is_stock_item": 1}).name,
+				"company": "_Test Company",
+				"rm_cost_as_per": "Valuation Rate",
+				"items": [{"item_code": rm, "qty": 1, "uom": "Nos"}],
+			}
+		).insert()
+
+		bom.items[0].uom = "Box"
+		bom.save()
+
+		self.assertEqual((bom.items[0].conversion_factor, bom.items[0].stock_qty), (12, 12))
+
+		bom.items[0].uom = "Nos"
+		bom.items[0].conversion_factor = 2
+		bom.save()
+
+		self.assertEqual(bom.items[0].conversion_factor, 2)
+
+	def test_conversion_factor_uses_global_uom_conversion(self):
+		bom = frappe.get_doc(
+			{
+				"doctype": "BOM",
+				"item": make_item(properties={"is_stock_item": 1}).name,
+				"company": "_Test Company",
+				"rm_cost_as_per": "Valuation Rate",
+				"items": [
+					{
+						"item_code": make_item(properties={"is_stock_item": 1, "stock_uom": "Kg"}).name,
+						"qty": 500,
+						"uom": "Gram",
+					}
+				],
+			}
+		).insert()
+
+		self.assertEqual((bom.items[0].conversion_factor, bom.items[0].stock_qty), (0.001, 0.5))
+
 	def test_operation_hour_rate_follows_workstation_and_conversion_rate(self):
 		from erpnext.manufacturing.doctype.operation.test_operation import make_operation
 		from erpnext.manufacturing.doctype.workstation.test_workstation import make_workstation
@@ -2453,6 +2582,21 @@ def make_batch_operation_bom(operation, workstation, **row_values):
 
 def get_default_bom(item_code="_Test FG Item 2"):
 	return frappe.db.get_value("BOM", {"item": item_code, "is_active": 1, "is_default": 1})
+
+
+def get_bom_with_operations():
+	return frappe.get_doc(
+		"BOM", frappe.db.get_value("BOM", {"item": "_Test FG Item 2", "with_operations": 1, "is_active": 1})
+	)
+
+
+@contextmanager
+def operations_and_job_cards_disabled():
+	frappe.db.set_single_value("Manufacturing Settings", "enable_operations_and_job_cards", 0)
+	try:
+		yield
+	finally:
+		frappe.db.set_single_value("Manufacturing Settings", "enable_operations_and_job_cards", 1)
 
 
 def make_user_with_roles(email, *roles):

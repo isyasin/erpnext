@@ -36,7 +36,7 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 		self.advance_payable_account = "Advance Paid - _TC"
 		self.income_account = "Sales - _TC"
 		self.expense_account = "Cost of Goods Sold - _TC"
-		self.warehouse = "All Warehouses - _TC"
+		self.warehouse = "_Test Warehouse - _TC"
 		self.customer_usd = "_Test Customer USD"
 		self.debtors_usd = "_Test Receivable USD - _TC"
 		self.creditors_usd = "_Test Payable USD - _TC"
@@ -1514,6 +1514,34 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 		self.assertEqual(pr.allocation[0].allocated_amount, 100)
 		self.assertEqual(pr.allocation[0].difference_amount, -500)
 
+		# the Difference Account chosen in the allocation dialog must be the one booked
+		from erpnext.accounts.doctype.account.test_account import create_account
+
+		override_account = create_account(
+			account_name="_Test PR Override Exchange Account",
+			parent_account="Indirect Expenses - _TC",
+			company=self.company,
+		)
+		pr.allocation[0].difference_account = override_account
+		pr.reconcile()
+
+		gain_loss_je = frappe.db.get_value(
+			"Journal Entry Account",
+			{"account": self.debtors_usd, "docstatus": 1, "reference_name": si.name, "credit": 500},
+			"parent",
+		)
+		self.assertEqual(
+			frappe.db.get_value("Journal Entry", gain_loss_je, "voucher_type"), "Exchange Gain Or Loss"
+		)
+		self.assertEqual(
+			frappe.db.get_value(
+				"Journal Entry Account",
+				{"parent": gain_loss_je, "account": ["!=", self.debtors_usd]},
+				"account",
+			),
+			override_account,
+		)
+
 	def test_differing_cost_center_on_invoice_and_payment(self):
 		"""
 		Cost Center filter should not affect outstanding amount calculation
@@ -1906,6 +1934,41 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 		self.assertEqual(pay.total_allocated_amount, 2000)
 		self.assertEqual(pay.unallocated_amount, 1000)
 		self.assertEqual(pay.difference_amount, 0)
+
+	def test_split_order_advance_with_fractional_amounts(self):
+		from erpnext.accounts.utils import update_reference_in_payment_entry
+
+		self.supplier = "_Test Supplier"
+		pi1 = self.create_purchase_invoice(rate=127.54, do_not_save=True)
+		pi2 = self.create_purchase_invoice(rate=247.72, do_not_save=True)
+		po = self.create_purchase_order(rate=375.26, do_not_save=True)
+		for doc in (pi1, pi2, po):
+			doc.disable_rounded_total = 1
+			doc.save().submit()
+
+		pay = get_payment_entry(po.doctype, po.name).save().submit()
+
+		over_allocation = frappe._dict(
+			voucher_detail_no=pay.references[0].name,
+			against_voucher_type=pi1.doctype,
+			against_voucher=pi1.name,
+			allocated_amount=375.27,
+		)
+		with self.assertRaisesRegex(frappe.ValidationError, "only .* is remaining"):
+			update_reference_in_payment_entry(over_allocation, frappe.get_doc(pay.doctype, pay.name))
+
+		pr = self.create_payment_reconciliation(party_is_customer=False)
+		pr.get_unreconciled_entries()
+		invoices = [x.as_dict() for x in pr.invoices]
+		payments = [x.as_dict() for x in pr.payments]
+		pr.allocate_entries(frappe._dict({"invoices": invoices, "payments": payments}))
+		pr.reconcile()
+
+		pay.reload()
+		self.assertEqual(
+			[(x.reference_name, x.allocated_amount) for x in pay.references],
+			[(pi1.name, 127.54), (pi2.name, 247.72)],
+		)
 
 	def test_rounding_of_unallocated_amount(self):
 		self.supplier = "_Test Supplier USD"
@@ -3150,6 +3213,45 @@ class TestPaymentReconciliation(ERPNextTestSuite):
 		self.assertEqual(si_b.outstanding_amount, 0)
 		# si_c is only partially settled: 72.57 - 50.83 = 21.74
 		self.assertAlmostEqual(si_c.outstanding_amount, 21.74, places=2)
+
+	def test_payment_reconciliation_limits_validation(self):
+		pr = self.create_payment_reconciliation()
+
+		# Negative invoice limit must raise ValidationError
+		pr.invoice_limit = -1
+		pr.payment_limit = 10
+		with self.assertRaisesRegex(frappe.ValidationError, "Invoice Limit must be a non-negative integer"):
+			pr.get_unreconciled_entries()
+
+		# Invalid invoice limit string must raise ValidationError
+		pr.invoice_limit = "not-an-int"
+		with self.assertRaisesRegex(frappe.ValidationError, "Invoice Limit must be a non-negative integer"):
+			pr.get_unreconciled_entries()
+
+		# Negative payment limit must raise ValidationError
+		pr.invoice_limit = 10
+		pr.payment_limit = -1
+		with self.assertRaisesRegex(frappe.ValidationError, "Payment Limit must be a non-negative integer"):
+			pr.get_unreconciled_entries()
+
+		# Invalid payment limit string must raise ValidationError
+		pr.payment_limit = "not-an-int"
+		with self.assertRaisesRegex(frappe.ValidationError, "Payment Limit must be a non-negative integer"):
+			pr.get_unreconciled_entries()
+
+		# Zero limit should be accepted without error (fetches all entries)
+		pr.invoice_limit = 0
+		pr.payment_limit = 0
+		pr.get_unreconciled_entries()
+		self.assertEqual(pr.invoice_limit, 0)
+		self.assertEqual(pr.payment_limit, 0)
+
+		# Valid string integers should be normalized to int
+		pr.invoice_limit = "15"
+		pr.payment_limit = "25"
+		pr.get_unreconciled_entries()
+		self.assertEqual(pr.invoice_limit, 15)
+		self.assertEqual(pr.payment_limit, 25)
 
 
 def create_fiscal_year(company, year_start_date, year_end_date):

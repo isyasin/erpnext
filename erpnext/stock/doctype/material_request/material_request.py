@@ -119,7 +119,8 @@ class MaterialRequest(BuyingController):
 				"target_parent_dt": "Sales Order",
 				"join_field": "packed_item",
 				"target_ref_field": "qty",
-				"source_field": "qty",
+				# packed item qty is in the component's stock uom
+				"source_field": "stock_qty",
 			},
 		]
 
@@ -179,12 +180,18 @@ class MaterialRequest(BuyingController):
 						).format(actual_so_qty - already_indented, item, so_no)
 					)
 
+	def set_item_amounts(self):
+		precision = self.precision("amount", "items")
+		for item in self.items:
+			item.amount = flt(flt(item.qty) * flt(item.rate), precision)
+
 	def validate(self):
 		self.clear_source_warehouse()
 		self.validate_material_request_type()
 		super().validate()
 
 		self.validate_schedule_date()
+		self.set_item_amounts()
 		self.check_for_on_hold_or_closed_status("Sales Order", "sales_order")
 		self.validate_with_previous_doc()
 		self.validate_uom_is_integer("uom", "qty")
@@ -249,6 +256,7 @@ class MaterialRequest(BuyingController):
 		price_not_uom_dependent = frappe.get_value(
 			"Price List", self.buying_price_list, "price_not_uom_dependent"
 		)
+		precision = self.precision("amount", "items")
 		for item in self.items:
 			rate = get_price_list_rate_for(
 				frappe._dict(
@@ -269,7 +277,7 @@ class MaterialRequest(BuyingController):
 					{
 						"price_list_rate": rate,
 						"rate": rate,
-						"amount": flt(rate * item.qty, item.precision("amount")),
+						"amount": flt(rate * item.qty, precision),
 					}
 				)
 
@@ -657,8 +665,28 @@ def validate_request_not_stopped(source_name):
 		frappe.throw(_("Material Request {0} is stopped").format(source_name), frappe.InvalidStatusError)
 
 
-def get_pending_pick_qty(row):
-	return flt(row.stock_qty) - max(flt(row.ordered_qty), flt(row.picked_qty))
+def get_open_pick_qty(material_request: str) -> dict[str, float]:
+	"""Stock qty picked on submitted pick lists but not yet transferred, per request row."""
+	pick_list = frappe.qb.DocType("Pick List")
+	pick_list_item = frappe.qb.DocType("Pick List Item")
+	rows = (
+		frappe.qb.from_(pick_list_item)
+		.join(pick_list)
+		.on(pick_list.name == pick_list_item.parent)
+		.select(
+			pick_list_item.material_request_item,
+			Sum(pick_list_item.picked_qty - pick_list_item.transferred_qty),
+		)
+		.where((pick_list.docstatus == 1) & (pick_list_item.material_request == material_request))
+		.groupby(pick_list_item.material_request_item)
+	).run()
+
+	return {row_name: flt(qty) for row_name, qty in rows}
+
+
+def get_pending_pick_qty(row, open_pick_qty: dict[str, float]):
+	# ordered_qty already holds what open picks transferred, so add only the untransferred part
+	return flt(row.stock_qty) - flt(row.ordered_qty) - flt(open_pick_qty.get(row.name))
 
 
 def get_draft_work_order_qty(material_request):
@@ -853,7 +881,9 @@ def make_purchase_order(
 			"Material Request Item": {
 				"doctype": "Purchase Order Item",
 				"field_map": generate_field_map(),
-				"field_no_map": ["item_code", "item_name", "qty"] if is_subcontracted else [],
+				"field_no_map": ["item_code", "item_name", "qty", "expense_account"]
+				if is_subcontracted
+				else [],
 				"postprocess": update_requested_item,
 				"condition": select_item,
 			},
@@ -1372,9 +1402,10 @@ def raise_work_orders(material_request: str, company: str):
 @frappe.whitelist()
 def create_pick_list(source_name: str, target_doc: str | dict | Document | None = None):
 	validate_request_not_stopped(source_name)
+	open_pick_qty = get_open_pick_qty(source_name)
 
 	def update_item(obj, target, source_parent):
-		qty = flt(get_pending_pick_qty(obj) / target.conversion_factor, obj.precision("qty"))
+		qty = flt(get_pending_pick_qty(obj, open_pick_qty) / target.conversion_factor, obj.precision("qty"))
 		target.qty = qty
 		target.stock_qty = qty * obj.conversion_factor
 		target.conversion_factor = obj.conversion_factor
@@ -1396,7 +1427,9 @@ def create_pick_list(source_name: str, target_doc: str | dict | Document | None 
 					"from_warehouse": "warehouse",
 				},
 				"postprocess": update_item,
-				"condition": lambda doc: flt(get_pending_pick_qty(doc), doc.precision("stock_qty")) > 0,
+				"condition": lambda doc: (
+					flt(get_pending_pick_qty(doc, open_pick_qty), doc.precision("stock_qty")) > 0
+				),
 			},
 		},
 		target_doc,

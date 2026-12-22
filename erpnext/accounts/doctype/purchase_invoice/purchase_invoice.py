@@ -40,7 +40,11 @@ from erpnext.accounts.utils import (
 )
 from erpnext.assets.doctype.asset.asset import is_cwip_accounting_enabled
 from erpnext.assets.doctype.asset_category.asset_category import get_asset_category_account
-from erpnext.controllers.accounts_controller import merge_taxes, validate_account_head
+from erpnext.controllers.accounts_controller import (
+	merge_taxes,
+	validate_account_head,
+	validate_account_is_not_party_account,
+)
 from erpnext.controllers.buying_controller import (
 	BuyingController,
 	get_received_stock_qty_status_args,
@@ -52,6 +56,7 @@ from erpnext.projects.doctype.project.project import update_purchase_cost
 from erpnext.stock.doctype.purchase_receipt.purchase_receipt import (
 	get_billed_amount_against_po,
 	get_billed_amount_against_pr,
+	get_billed_qty_amount_against_purchase_receipt,
 	get_purchase_receipts_against_po_details,
 	set_qty_and_amount_net_of_returns,
 	update_billed_amount_based_on_po,
@@ -314,7 +319,18 @@ class PurchaseInvoice(BuyingController):
 		self.set_against_expense_account()
 		self.validate_write_off_account()
 		self.validate_write_off_cost_center()
-		self.validate_multiple_billing("Purchase Receipt", "pr_detail", "amount")
+		buying_settings = frappe.get_cached_doc("Buying Settings")
+		if not buying_settings.set_landed_cost_based_on_purchase_invoice_rate:
+			self.validate_multiple_billing("Purchase Receipt", "pr_detail", "amount")
+		elif not self.is_return or self.update_billed_amount_in_purchase_receipt:
+			self.validate_multiple_billing(
+				"Purchase Receipt",
+				"pr_detail",
+				"qty",
+				reference_field="received_qty"
+				if buying_settings.bill_for_rejected_quantity_in_purchase_invoice
+				else "qty",
+			)
 		self.set_status()
 		self.validate_purchase_receipt_if_update_stock()
 		self.validate_exchange_rate_with_purchase_receipt()
@@ -755,6 +771,7 @@ class PurchaseInvoice(BuyingController):
 	def validate_expense_account(self):
 		for item in self.get("items"):
 			validate_account_head(item.idx, item.expense_account, self.company, _("Expense"))
+			validate_account_is_not_party_account(item.idx, item.expense_account, _("Expense"))
 
 	def set_against_expense_account(self, force=False):
 		against_accounts = []
@@ -890,7 +907,7 @@ class PurchaseInvoice(BuyingController):
 					"extra_cond": """ and exists(select name from `tabPurchase Invoice`
 					where name=`tabPurchase Invoice Item`.parent and update_stock = 1)""",
 					"percent_join_field": "material_request",
-					"validate_qty": False,
+					"validate_overflow": False,
 				}
 			)
 			if cint(self.is_return):
@@ -1371,6 +1388,11 @@ class PurchaseInvoice(BuyingController):
 						self.make_provisional_gl_entry(gl_entries, item)
 
 					if not self.is_internal_transfer():
+						# When Update Stock is disabled, this invoice has no stock impact: the linked
+						# Purchase Receipt already booked the stock (at standard) and the Purchase Price
+						# Variance. Here we only clear "Stock Received But Not Billed" at the full billed
+						# amount against the supplier - booking PPV again would double count it and leave
+						# SRBNB partially uncleared.
 						gl_entries.append(
 							self.get_gl_dict(
 								{
@@ -1633,6 +1655,34 @@ class PurchaseInvoice(BuyingController):
 		stock_value = voucher_wise_stock_value.get((item.name, item.from_warehouse))
 		return None if stock_value is None else -flt(stock_value)
 
+	def get_stock_variance_account(self, item):
+		"""Return the account for stock valuation difference.
+		Standard Cost items use the Purchase Price Variance account. Other items use
+		the default expense account, falling back to the item expense account for
+		returns and the stock/asset received but not billed account for non-returns."""
+		from erpnext.stock.doctype.item_standard_cost.item_standard_cost import (
+			get_purchase_price_variance_account,
+		)
+		from erpnext.stock.utils import get_valuation_method
+
+		if item.item_code and get_valuation_method(item.item_code, self.company) == "Standard Cost":
+			return get_purchase_price_variance_account(item.item_code, self.company)
+
+		default_expense = self.get_company_default("default_expense_account", ignore_validation=True)
+		if default_expense:
+			return default_expense
+
+		if self.is_return and item.expense_account:
+			return item.expense_account
+
+		stock_asset_rbnb = (
+			self.get_company_default("asset_received_but_not_billed", ignore_validation=True)
+			if item.is_fixed_asset
+			else self.get_company_default("stock_received_but_not_billed", ignore_validation=True)
+		)
+
+		return stock_asset_rbnb or item.expense_account
+
 	def make_stock_adjustment_entry(self, gl_entries, item, voucher_wise_stock_value, account_currency):
 		net_amt_precision = item.precision("base_net_amount")
 
@@ -1677,20 +1727,7 @@ class PurchaseInvoice(BuyingController):
 			)
 
 			if flt(stock_amount, net_amt_precision) != flt(returned_stock_value, net_amt_precision):
-				stock_asset_rbnb = (
-					self.get_company_default("asset_received_but_not_billed", ignore_validation=True)
-					if item.is_fixed_asset
-					else self.get_company_default("stock_received_but_not_billed", ignore_validation=True)
-				)
-				fallback_account = (
-					(item.expense_account or stock_asset_rbnb)
-					if self.is_return
-					else (stock_asset_rbnb or item.expense_account)
-				)
-				cost_of_goods_sold_account = (
-					self.get_company_default("default_expense_account", ignore_validation=True)
-					or fallback_account
-				)
+				cost_of_goods_sold_account = self.get_stock_variance_account(item)
 				stock_adjustment_amt = stock_amount - returned_stock_value
 
 				gl_entries.append(
@@ -1715,20 +1752,7 @@ class PurchaseInvoice(BuyingController):
 			and warehouse_debit_amount
 			!= flt(voucher_wise_stock_value.get((item.name, item.warehouse)), net_amt_precision)
 		):
-			stock_asset_rbnb = (
-				self.get_company_default("asset_received_but_not_billed", ignore_validation=True)
-				if item.is_fixed_asset
-				else self.get_company_default("stock_received_but_not_billed", ignore_validation=True)
-			)
-			fallback_account = (
-				(item.expense_account or stock_asset_rbnb)
-				if self.is_return
-				else (stock_asset_rbnb or item.expense_account)
-			)
-			cost_of_goods_sold_account = (
-				self.get_company_default("default_expense_account", ignore_validation=True)
-				or fallback_account
-			)
+			cost_of_goods_sold_account = self.get_stock_variance_account(item)
 			stock_amount = flt(voucher_wise_stock_value.get((item.name, item.warehouse)), net_amt_precision)
 			stock_adjustment_amt = warehouse_debit_amount - stock_amount
 
@@ -2165,13 +2189,42 @@ class PurchaseInvoice(BuyingController):
 			"Buying Settings", "set_landed_cost_based_on_purchase_invoice_rate"
 		)
 
-		for pr in set(updated_pr):
-			from erpnext.stock.doctype.purchase_receipt.purchase_receipt import update_billing_percentage
+		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import (
+			update_billing_percentage,
+			update_landed_cost_of_returned_receipts,
+		)
 
+		for pr in set(updated_pr):
 			pr_doc = frappe.get_lazy_doc("Purchase Receipt", pr)
 			update_billing_percentage(
 				pr_doc, update_modified=update_modified, adjust_incoming_rate=adjust_incoming_rate
 			)
+
+		if adjust_incoming_rate:
+			self.update_billing_status_in_receipts_on_po_lines(set(updated_pr), update_modified)
+
+		update_landed_cost_of_returned_receipts(set(updated_pr), update_modified)
+
+	def update_billing_status_in_receipts_on_po_lines(self, updated_pr: set, update_modified: bool) -> None:
+		"""Order invoices are spread over every receipt on the line, so billing by qty can shift on any of them."""
+		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import update_billing_percentage
+
+		po_details = list({d.po_detail for d in self.get("items") if d.po_detail})
+		if not po_details:
+			return
+
+		receipts = {pr_item.parent for pr_item in get_purchase_receipts_against_po_details(po_details)}
+		for pr in receipts - updated_pr:
+			pr_doc = frappe.get_lazy_doc("Purchase Receipt", pr)
+			update_billing_percentage(pr_doc, update_modified=update_modified)
+
+	def get_already_billed_amount(self, reference_names, item_ref_dn, based_on):
+		"""Qty billing counts each receipt row's invoiced qty the way the receipt's billing status does."""
+		if based_on != "qty":
+			return super().get_already_billed_amount(reference_names, item_ref_dn, based_on)
+
+		billed = get_billed_qty_amount_against_purchase_receipt(reference_names, billing_only=True)
+		return frappe._dict((pr_detail, row["qty"]) for pr_detail, row in billed.items())
 
 	def get_pr_details_billed_amt(self):
 		# Get billed amount based on purchase receipt item reference (pr_detail) in purchase invoice

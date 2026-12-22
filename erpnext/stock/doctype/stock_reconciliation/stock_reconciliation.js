@@ -6,7 +6,7 @@ frappe.provide("erpnext.accounts.dimensions");
 
 frappe.ui.form.on("Stock Reconciliation", {
 	setup(frm) {
-		frm.ignore_doctypes_on_cancel_all = ["Serial and Batch Bundle"];
+		frm.ignore_doctypes_on_cancel_all = ["Serial and Batch Bundle", "Item Standard Cost"];
 		frm.barcode_scanner = new erpnext.utils.BarcodeScanner({
 			frm: frm,
 			uom_field: "stock_uom",
@@ -149,6 +149,7 @@ frappe.ui.form.on("Stock Reconciliation", {
 			function (data) {
 				frappe.call({
 					method: "erpnext.stock.doctype.stock_reconciliation.stock_reconciliation.get_items",
+					type: "QUERY",
 					args: {
 						warehouse: data.warehouse,
 						posting_date: frm.doc.posting_date,
@@ -201,6 +202,7 @@ frappe.ui.form.on("Stock Reconciliation", {
 		if (d.item_code && d.warehouse) {
 			frappe.call({
 				method: "erpnext.stock.doctype.stock_reconciliation.stock_reconciliation.get_stock_balance_for",
+				type: "QUERY",
 				args: {
 					item_code: d.item_code,
 					warehouse: d.warehouse,

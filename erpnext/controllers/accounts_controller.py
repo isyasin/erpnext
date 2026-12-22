@@ -5,10 +5,10 @@
 import json
 from collections import defaultdict
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import frappe
 from frappe import _, _dict, bold, qb, throw
-from frappe.automation.doctype.auto_repeat.auto_repeat import month_map
 from frappe.contacts.doctype.address.address import get_address_display
 from frappe.model.document import Document
 from frappe.model.workflow import get_workflow_name
@@ -71,7 +71,7 @@ from erpnext.controllers.sales_and_purchase_return import validate_return
 from erpnext.exceptions import InvalidCurrency
 from erpnext.selling.doctype.party_specific_item.party_specific_item import get_allowed_items_condition
 from erpnext.setup.utils import get_exchange_rate
-from erpnext.stock.doctype.item.item import get_uom_conv_factor
+from erpnext.stock.doctype.item.item import get_uom_conv_factor, validate_item_uoms
 from erpnext.stock.doctype.packed_item.packed_item import (
 	get_packed_items_of_order_rows,
 	make_packing_list,
@@ -379,7 +379,7 @@ class AccountsController(TransactionBase):
 
 			pos_check_field = "is_pos" if self.doctype == "Sales Invoice" else "is_paid"
 			if cint(self.allocate_advances_automatically) and not cint(self.get(pos_check_field)):
-				self.set_advances()
+				self._set_advances()
 
 			self.set_advance_gain_or_loss()
 
@@ -838,6 +838,8 @@ class AccountsController(TransactionBase):
 
 	def shift_service_dates(self, reference_doc, auto_repeat_doc):
 		"""Move item service dates into the new invoice period (used by Auto Repeat)."""
+		from frappe.automation.doctype.auto_repeat.auto_repeat import month_map
+
 		if not (self.from_date and self.to_date and reference_doc.from_date and reference_doc.to_date):
 			return
 
@@ -1240,8 +1242,12 @@ class AccountsController(TransactionBase):
 				if self.price_list_currency == self.company_currency:
 					self.plc_conversion_rate = 1.0
 
-				elif not self.plc_conversion_rate or (
-					previous_price_list_currency and previous_price_list_currency != self.price_list_currency
+				elif self.price_list_currency != self.currency and (
+					not self.plc_conversion_rate
+					or (
+						previous_price_list_currency
+						and previous_price_list_currency != self.price_list_currency
+					)
 				):
 					self.plc_conversion_rate = get_exchange_rate(
 						self.price_list_currency, self.company_currency, transaction_date, args
@@ -1257,6 +1263,9 @@ class AccountsController(TransactionBase):
 				self.conversion_rate = get_exchange_rate(
 					self.currency, self.company_currency, transaction_date, args
 				)
+
+			if self.price_list_currency == self.currency:
+				self.plc_conversion_rate = self.conversion_rate
 
 	def on_recurring(self, reference_doc, auto_repeat_doc):
 		self.refresh_exchange_rates()
@@ -1608,6 +1617,7 @@ class AccountsController(TransactionBase):
 	def validate_tax_account_company(self):
 		for d in self.get("taxes"):
 			if d.account_head:
+				validate_account_is_not_party_account(d.idx, d.account_head, _("Taxes and Charges"))
 				tax_account_company = frappe.get_cached_value("Account", d.account_head, "company")
 				if tax_account_company != self.company:
 					frappe.throw(
@@ -1837,11 +1847,29 @@ class AccountsController(TransactionBase):
 	def set_advances(self):
 		"""Returns list of advances against Account, Party, Reference"""
 
+		# Advance rows show voucher amounts and remarks. Saving the invoice fills them without this check.
+		if not self.flags.ignore_permissions and not (
+			frappe.has_permission("Payment Entry", "read") and frappe.has_permission("Journal Entry", "read")
+		):
+			frappe.throw(
+				_("You need read permission on {0} and {1} to get advances.").format(
+					_("Payment Entry"), _("Journal Entry")
+				),
+				frappe.PermissionError,
+				title=_("Not Permitted"),
+			)
+
+		self._set_advances()
+
+	def _set_advances(self):
+		self.set("advances", [])
+		if self.get("is_return"):
+			return
+
 		res = self.get_advance_entries(
 			include_unallocated=not cint(self.get("only_include_allocated_payments"))
 		)
 
-		self.set("advances", [])
 		advance_allocated = 0
 		for d in res:
 			if self.get("party_account_currency") == self.company_currency:
@@ -1879,14 +1907,17 @@ class AccountsController(TransactionBase):
 			amount_field = "credit_in_account_currency"
 			order_field = "sales_order"
 			order_doctype = "Sales Order"
-			party_account.append(self.debit_to)
+			party_account_field = "debit_to"
 		else:
 			party_type = "Supplier"
 			party = self.supplier
 			amount_field = "debit_in_account_currency"
 			order_field = "purchase_order"
 			order_doctype = "Purchase Order"
-			party_account.append(self.credit_to)
+			party_account_field = "credit_to"
+
+		self.validate_party_account_company(party_account_field)
+		party_account.append(self.get(party_account_field))
 
 		party_accounts = get_party_account(
 			party_type, party=party, company=self.company, include_advance=True
@@ -1915,6 +1946,27 @@ class AccountsController(TransactionBase):
 		res = journal_entries + payment_entries
 
 		return res
+
+	def validate_party_account_company(self, fieldname: str) -> None:
+		"""Advances are looked up by this account, so it must belong to the document's company."""
+		account = self.get(fieldname)
+		if not account:
+			return
+
+		if (
+			isinstance(account, str)
+			and frappe.get_cached_value("Account", account, "company") == self.company
+		):
+			return
+
+		frappe.throw(
+			_("{0} account {1} does not belong to company {2}").format(
+				frappe.bold(_(self.meta.get_label(fieldname))),
+				frappe.bold(account),
+				frappe.bold(self.company),
+			),
+			title=_("Invalid Account"),
+		)
 
 	def is_inclusive_tax(self):
 		is_inclusive = cint(frappe.get_single_value("Accounts Settings", "show_inclusive_tax_in_print"))
@@ -2168,6 +2220,8 @@ class AccountsController(TransactionBase):
 						gain_loss_account = frappe.get_cached_value(
 							"Company", self.company, "exchange_gain_loss_account"
 						)
+						if args and args.get("difference_account") and args.get("reference_idx") == d.idx:
+							gain_loss_account = args.difference_account
 						je = create_gain_loss_journal(
 							self.company,
 							args.get("difference_posting_date") if args else self.posting_date,
@@ -2479,10 +2533,13 @@ class AccountsController(TransactionBase):
 				)
 			)
 
-	def validate_multiple_billing(self, ref_dt, item_ref_dn, based_on):
+	def validate_multiple_billing(self, ref_dt, item_ref_dn, based_on, reference_field: str | None = None):
+		"""`reference_field` is the reference row's field to bill against, `based_on` by default."""
 		from erpnext.controllers.status_updater import get_allowance_for
 
-		ref_wise_billed_amount = self.get_reference_wise_billed_amt(ref_dt, item_ref_dn, based_on)
+		ref_wise_billed_amount = self.get_reference_wise_billed_amt(
+			ref_dt, item_ref_dn, based_on, reference_field or based_on
+		)
 
 		if not ref_wise_billed_amount:
 			return
@@ -2510,15 +2567,11 @@ class AccountsController(TransactionBase):
 			total_overbilled_amt += overbill_amt
 
 			if overbill_amt > precision_allowance and not is_overbilling_allowed:
-				if self.doctype != "Purchase Invoice" or not cint(
-					frappe.db.get_single_value(
-						"Buying Settings", "bill_for_rejected_quantity_in_purchase_invoice"
-					)
-				):
+				if not self.is_rejected_qty_billed_by_amount(based_on):
 					overbilled_items.append(row)
 
 		if overbilled_items:
-			self.throw_overbill_exception(overbilled_items, precision)
+			self.throw_overbill_exception(overbilled_items, precision, based_on)
 
 		if is_overbilling_allowed and total_overbilled_amt > 0.1:
 			frappe.msgprint(
@@ -2528,6 +2581,18 @@ class AccountsController(TransactionBase):
 				indicator="orange",
 				alert=True,
 			)
+
+	def is_rejected_qty_billed_by_amount(self, based_on: str) -> bool:
+		"""Billed rejected qty has no value on the receipt, so an amount check cannot hold it."""
+		return (
+			based_on == "amount"
+			and self.doctype == "Purchase Invoice"
+			and cint(
+				frappe.db.get_single_value(
+					"Buying Settings", "bill_for_rejected_quantity_in_purchase_invoice"
+				)
+			)
+		)
 
 	def get_billing_reference_details(self, reference_names, reference_doctype, based_on):
 		return frappe._dict(
@@ -2539,7 +2604,7 @@ class AccountsController(TransactionBase):
 			)
 		)
 
-	def get_reference_wise_billed_amt(self, ref_dt, item_ref_dn, based_on):
+	def get_reference_wise_billed_amt(self, ref_dt, item_ref_dn, based_on, reference_field: str):
 		"""
 		Returns Sum of Amount of
 		Sales/Purchase Invoice Items
@@ -2553,7 +2618,9 @@ class AccountsController(TransactionBase):
 
 		ref_wise_billed_amount = {}
 		precision = self.precision(based_on, "items")
-		reference_details = self.get_billing_reference_details(reference_names, ref_dt + " Item", based_on)
+		reference_details = self.get_billing_reference_details(
+			reference_names, ref_dt + " Item", reference_field
+		)
 		already_billed = self.get_already_billed_amount(reference_names, item_ref_dn, based_on)
 
 		for item in self.items:
@@ -2577,7 +2644,9 @@ class AccountsController(TransactionBase):
 
 			ref_wise_billed_amount.setdefault(
 				key,
-				frappe._dict(item_code=item.item_code, billed_amt=0.0, ref_amt=ref_amt, rows=[]),
+				frappe._dict(
+					item_code=item.item_code, uom=item.get("uom"), billed_amt=0.0, ref_amt=ref_amt, rows=[]
+				),
 			)
 
 			ref_wise_billed_amount[key]["rows"].append(item.idx)
@@ -2603,7 +2672,7 @@ class AccountsController(TransactionBase):
 			).run()
 		)
 
-	def throw_overbill_exception(self, overbilled_items, precision):
+	def throw_overbill_exception(self, overbilled_items, precision, based_on: str):
 		message = (
 			_("<p>Cannot overbill for the following Items:</p>")
 			+ "<ul>"
@@ -2611,7 +2680,7 @@ class AccountsController(TransactionBase):
 				_("<li>Item {0} in row(s) {1} billed more than {2}</li>").format(
 					frappe.bold(item.item_code),
 					", ".join(str(x) for x in item.rows),
-					frappe.bold(fmt_money(item.max_allowed_amt, precision=precision, currency=self.currency)),
+					frappe.bold(self.get_formatted_limit(item, precision, based_on)),
 				)
 				for item in overbilled_items
 			)
@@ -2620,6 +2689,12 @@ class AccountsController(TransactionBase):
 		message += _("<p>To allow over-billing, please set allowance in Accounts Settings.</p>")
 
 		frappe.throw(_(message))
+
+	def get_formatted_limit(self, item: frappe._dict, precision: int, based_on: str) -> str:
+		if based_on == "qty":
+			return f"{flt(item.max_allowed_amt, precision)} {item.uom}"
+
+		return fmt_money(item.max_allowed_amt, precision=precision, currency=self.currency)
 
 	def get_company_default(self, fieldname, ignore_validation=False):
 		from erpnext.accounts.utils import _get_company_default
@@ -3103,7 +3178,6 @@ class AccountsController(TransactionBase):
 				"invoice_portion": schedule.invoice_portion,
 				"mode_of_payment": schedule.mode_of_payment,
 				"description": schedule.description,
-				"paid_amount": schedule.paid_amount,
 				"discount_type": schedule.discount_type,
 				"discount": schedule.discount,
 				"discount_date": schedule.discount_date,
@@ -3862,6 +3936,17 @@ def validate_account_head(idx: int, account: str, company: str, context: str | N
 		)
 
 
+def validate_account_is_not_party_account(idx: int, account: str, context: str | None = None) -> None:
+	account_type = frappe.get_cached_value("Account", account, "account_type")
+	if account_type in ("Receivable", "Payable"):
+		frappe.throw(
+			_(
+				"Row {0}: {1} is a {2} account and cannot be used as {3} Account. Please select a different account."
+			).format(idx, frappe.bold(account), _(account_type), context or ""),
+			title=_("{0} Account Not Allowed").format(_(account_type)),
+		)
+
+
 def validate_cost_center(tax, doc):
 	if not tax.cost_center:
 		return
@@ -4305,8 +4390,8 @@ def get_payment_term_details(
 		term_details.due_date = get_due_date(term, date)
 		term_details.discount_date = get_discount_date(term, date) if has_discount else None
 
-	if getdate(term_details.due_date) < getdate(posting_date):
-		term_details.due_date = posting_date
+	if date and getdate(term_details.due_date) < getdate(date):
+		term_details.due_date = date
 
 	return term_details
 
@@ -4434,6 +4519,9 @@ def set_order_defaults(parent_doctype, parent_doctype_name, child_doctype, child
 	child_item.warehouse = get_new_child_item_warehouse(p_doc, item, trans_item, child_doctype)
 	conversion_factor = flt(get_conversion_factor(item.item_code, child_item.uom).get("conversion_factor"))
 	child_item.conversion_factor = flt(trans_item.get("conversion_factor")) or conversion_factor
+	if "rate" not in trans_item:
+		set_rate_from_price_list(p_doc, child_item, trans_item)
+
 	child_item.price_list_rate = flt(trans_item.get("price_list_rate"))
 	child_item.update(_get_bin_details(child_item.item_code, child_item.warehouse, p_doc.get("company")))
 
@@ -4445,6 +4533,13 @@ def set_order_defaults(parent_doctype, parent_doctype_name, child_doctype, child
 	set_child_tax_template_and_map(item, child_item, p_doc)
 	add_taxes_from_tax_template(child_item, p_doc)
 	return child_item
+
+
+def set_rate_from_price_list(p_doc, child_item, trans_item: dict) -> None:
+	"""Price a new row sent without a rate at its price list rate, as the Update Items dialog does."""
+	details = p_doc.fetch_item_details({**child_item.as_dict(), "qty": trans_item.get("qty")})
+	price_list_rate = flt(details.price_list_rate, child_item.precision("price_list_rate"))
+	trans_item["price_list_rate"] = trans_item["rate"] = price_list_rate
 
 
 def get_new_child_item_warehouse(p_doc, item, trans_item: dict, child_doctype: str) -> str | None:
@@ -4552,6 +4647,11 @@ def update_bin_on_delete(rows, parent):
 
 	for material_request, items in request_items.items():
 		frappe.get_doc("Material Request", material_request).update_requested_qty(items)
+
+
+def validate_changed_uoms(parent, data, child_docname) -> None:
+	current_uoms = {row.name: row.uom for row in parent.get(child_docname)}
+	validate_item_uoms([frappe._dict(d) for d in data if d.get("uom") != current_uoms.get(d.get("docname"))])
 
 
 def validate_blanket_order_changes(parent, data) -> None:
@@ -4800,6 +4900,29 @@ def update_child_qty_rate(
 					)
 				)
 
+	def validate_item_codes_unchanged(doc, data):
+		current_rows = {row.name: row for row in doc.items}
+		for d in data:
+			row = current_rows.get(d.get("docname"))
+			if row and d.get("item_code") and d.get("item_code") != row.item_code:
+				frappe.throw(
+					_(
+						"Row #{0}: Cannot change the item of an existing row from {1} to {2}. Remove the row and add a new one instead."
+					).format(row.idx, frappe.bold(row.item_code), frappe.bold(d.get("item_code")))
+				)
+
+	def validate_new_item_types(data):
+		"""Added rows must be items this order can sell or buy, as a normal save checks."""
+		from erpnext.controllers.buying_controller import validate_item_type
+
+		new_rows = SimpleNamespace(
+			items=[frappe._dict(item_code=d.get("item_code")) for d in data if not d.get("docname")]
+		)
+		if parent_doctype in ("Sales Order", "Quotation"):
+			validate_item_type(new_rows, "is_sales_item", "sales")
+		else:
+			validate_item_type(new_rows, "is_purchase_item", "purchase")
+
 	def validate_workflow_conditions(doc):
 		workflow = get_workflow_name(doc.doctype)
 		if not workflow:
@@ -4987,11 +5110,17 @@ def update_child_qty_rate(
 	rows_with_kept_reservation = get_rows_with_kept_reservation(parent)
 	validate_parent_status(parent)
 	validate_rows_belong_to_parent(parent, data)
+	validate_item_codes_unchanged(parent, data)
+	validate_new_item_types(data)
 	validate_blanket_order_changes(parent, data)
+	validate_changed_uoms(parent, data, child_docname)
 
 	packed_items_before_update = {}
+	projects_before_update = set()
 	if parent_doctype == "Sales Order":
 		packed_items_before_update = get_packed_items_of_order_rows({row.name for row in parent.items})
+		# a removed row's project drops its amount too
+		projects_before_update = parent.get_projects()
 
 	if parent_doctype == "Quotation":
 		transacted_stock_qty = get_ordered_items(parent.name)
@@ -5167,6 +5296,11 @@ def update_child_qty_rate(
 		parent.doctype, parent.company, parent.base_grand_total, parent
 	)
 
+	if parent_doctype in ("Sales Order", "Quotation"):
+		parent.validate_max_discount()
+	if parent_doctype in ("Sales Order", "Purchase Order"):
+		parent.validate_maintain_same_rate()
+
 	if parent_doctype != "Supplier Quotation":
 		parent.set_payment_schedule()
 	if parent_doctype == "Purchase Order":
@@ -5189,6 +5323,7 @@ def update_child_qty_rate(
 
 		if any_qty_changed or items_added_or_removed or any_conversion_factor_changed:
 			parent.update_prevdoc_status()
+			parent.warn_about_overflow()
 
 		parent.update_requested_qty()
 		parent.update_ordered_qty()
@@ -5219,8 +5354,10 @@ def update_child_qty_rate(
 		parent.validate_for_duplicate_items()
 		parent.validate_warehouse()
 		parent.update_reserved_qty()
-		parent.update_project()
+		parent.update_project(projects_before_update)
 		parent.update_prevdoc_status("submit", update_quotation_qty=True)
+		if any_qty_changed or items_added_or_removed or any_conversion_factor_changed:
+			parent.warn_about_overflow()
 		parent.update_delivery_status()
 
 	elif parent_doctype == "Supplier Quotation":

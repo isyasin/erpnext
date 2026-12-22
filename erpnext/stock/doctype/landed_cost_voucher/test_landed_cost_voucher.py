@@ -3,6 +3,7 @@
 
 
 import copy
+from unittest.mock import patch
 
 import frappe
 from frappe.utils import add_days, add_to_date, flt, now, nowtime, today
@@ -188,6 +189,31 @@ class TestLandedCostVoucher(ERPNextTestSuite):
 			frappe.ValidationError, self.make_claiming_voucher(receipt, vendor_invoice, 5000).insert
 		)
 
+	def test_vendor_invoice_row_without_amount_claims_unclaimed_amount(self):
+		receipt = make_purchase_receipt(qty=10, rate=100)
+		vendor_invoice = make_purchase_invoice(item_code="_Test Non Stock Item", qty=1, rate=1000).name
+
+		lcv = self.make_claiming_voucher(receipt, vendor_invoice, 1000)
+		lcv.vendor_invoices[0].amount = 0
+		lcv.insert()
+		self.assertEqual(lcv.vendor_invoices[0].amount, 1000)
+
+	def test_vendor_invoice_change_refetches_amount_left_unchanged(self):
+		receipt = make_purchase_receipt(qty=10, rate=100)
+		first = make_purchase_invoice(item_code="_Test Non Stock Item", qty=1, rate=1000).name
+		second = make_purchase_invoice(item_code="_Test Non Stock Item", qty=1, rate=600).name
+
+		lcv = self.make_claiming_voucher(receipt, first, 1000)
+		lcv.insert()
+		lcv.vendor_invoices[0].vendor_invoice = second
+		lcv.save()
+		self.assertEqual(lcv.vendor_invoices[0].amount, 600)
+
+		lcv.vendor_invoices[0].vendor_invoice = first
+		lcv.vendor_invoices[0].amount = 400
+		lcv.save()
+		self.assertEqual(lcv.vendor_invoices[0].amount, 400)
+
 	def test_stock_account_cannot_be_charge_account(self):
 		receipt = make_purchase_receipt(qty=10, rate=100)
 		stock_account = frappe.db.get_value(
@@ -202,6 +228,21 @@ class TestLandedCostVoucher(ERPNextTestSuite):
 			do_not_save=True,
 		)
 		self.assertRaises(frappe.ValidationError, lcv.insert)
+
+	def test_party_account_cannot_be_charge_account(self):
+		receipt = make_purchase_receipt(qty=10, rate=100)
+
+		for account in ("Creditors - _TC", "Debtors - _TC"):
+			lcv = make_landed_cost_voucher(
+				receipt_document_type=receipt.doctype,
+				receipt_document=receipt.name,
+				charges=100,
+				expense_account=account,
+				do_not_save=True,
+			)
+			self.assertRaisesRegex(
+				frappe.ValidationError, "cannot be used for landed cost charges", lcv.insert
+			)
 
 	def test_purchase_and_return_with_qty_based_charges_can_be_submitted(self):
 		purchase = make_purchase_receipt(qty=2, rate=100)
@@ -353,6 +394,8 @@ class TestLandedCostVoucher(ERPNextTestSuite):
 		details = lcv.get_receipt_document_details("Purchase Invoice", vendor_invoice)
 		self.assertEqual(details.grand_total, 1000)
 		self.assertRaises(frappe.PermissionError, lcv.get_vendor_invoice_amount, vendor_invoice)
+		lcv.append("vendor_invoices", {"vendor_invoice": vendor_invoice})
+		self.assertRaises(frappe.PermissionError, lcv.set_vendor_invoice_amounts)
 
 	def test_get_items_needs_receipt_access(self):
 		from frappe.core.doctype.user_permission.test_user_permission import create_user
@@ -973,6 +1016,46 @@ class TestLandedCostVoucher(ERPNextTestSuite):
 
 		self.assertEqual(pr.items[0].landed_cost_voucher_amount, 100)
 		self.assertEqual(pr.items[1].landed_cost_voucher_amount, 100)
+
+	def test_landed_cost_of_all_receipt_rows_read_in_one_query(self):
+		pr = make_purchase_receipt(
+			company="_Test Company with perpetual inventory",
+			warehouse="Stores - TCP1",
+			supplier_warehouse="Stores - TCP1",
+			do_not_save=True,
+		)
+		for qty in (5, 10):
+			pr.append(
+				"items",
+				{
+					"item_code": "_Test Item",
+					"warehouse": "Stores - TCP1",
+					"cost_center": "Main - TCP1",
+					"qty": qty,
+					"rate": 100,
+				},
+			)
+		pr.submit()
+
+		make_landed_cost_voucher(
+			company=pr.company,
+			receipt_document_type="Purchase Receipt",
+			receipt_document=pr.name,
+			charges=350,
+		)
+
+		pr.load_from_db()
+		for row in pr.items:
+			row.landed_cost_voucher_amount = 0
+
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as queries:
+			pr.set_landed_cost_voucher_amount()
+
+		landed_cost_queries = [
+			call for call in queries.call_args_list if "tabLanded Cost Item" in str(call.args[0])
+		]
+		self.assertEqual(len(landed_cost_queries), 1)
+		self.assertEqual([row.landed_cost_voucher_amount for row in pr.items], [50, 100, 200])
 
 	def test_multi_currency_lcv(self):
 		from erpnext.setup.doctype.currency_exchange.test_currency_exchange import save_new_records

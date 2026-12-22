@@ -3,6 +3,7 @@
 
 import copy
 import json
+from collections import defaultdict
 
 import frappe
 from frappe import _, bold
@@ -35,6 +36,7 @@ from erpnext.controllers.item_variant import (
 )
 from erpnext.setup.doctype.uom.uom import validate_uoms_are_enabled
 from erpnext.setup.utils import get_exchange_rate
+from erpnext.stock.doctype.item.item_series import validate_item_series
 from erpnext.stock.doctype.item_default.item_default import ItemDefault
 from erpnext.stock.serial_batch_bundle import SerialBatchCreation
 from erpnext.stock.utils import get_valuation_method
@@ -151,7 +153,7 @@ class Item(Document):
 		total_projected_qty: DF.Float
 		uoms: DF.Table[UOMConversionDetail]
 		use_serial_no_wise_valuation: DF.Check
-		valuation_method: DF.Literal["", "FIFO", "Moving Average", "LIFO"]
+		valuation_method: DF.Literal["", "FIFO", "Moving Average", "LIFO", "Standard Cost"]
 		valuation_rate: DF.Currency
 		variant_based_on: DF.Literal["Item Attribute", "Manufacturer"]
 		variant_of: DF.Link | None
@@ -230,6 +232,7 @@ class Item(Document):
 				self.set_opening_stock()
 
 	def validate(self):
+		self.opening_stock = flt(self.opening_stock)
 		if not self.item_name:
 			self.item_name = self.item_code
 
@@ -261,6 +264,7 @@ class Item(Document):
 		self.clear_retain_sample()
 		self.validate_retain_sample()
 		self.validate_uom_conversion_factor()
+		self.validate_default_uoms()
 		self.validate_customer_provided_part()
 		self.update_defaults_from_item_group()
 		self.validate_item_defaults()
@@ -270,6 +274,7 @@ class Item(Document):
 		self.validate_serialized_change_with_bundle()
 		self.validate_serial_no_wise_valuation()
 		self.set_valuation_method_for_serial_no_wise_valuation()
+		self.validate_standard_cost_change()
 		self.validate_item_tax_net_rate_range()
 
 		if not self.is_new():
@@ -565,19 +570,19 @@ class Item(Document):
 		if self.has_serial_no == 1 and self.is_stock_item == 0 and not self.is_fixed_asset:
 			frappe.throw(_("'Has Serial No' can not be 'Yes' for non-stock item"))
 
+		if not cint(self.is_stock_item):
+			for field in ("has_batch_no", "create_new_batch"):
+				if self.has_value_changed(field) or self.has_value_changed("is_stock_item"):
+					self.set(field, 0)
+
 		if self.has_serial_no == 0 and self.serial_no_series:
 			self.serial_no_series = None
 
 	def validate_naming_series(self):
+		validate_item_series(self)
+
 		for field in ["serial_no_series", "batch_number_series"]:
 			series = self.get(field)
-			if series and "#" in series and "." not in series:
-				frappe.throw(
-					_("Invalid naming series (. missing) for {0}").format(
-						frappe.bold(self.meta.get_field(field).label)
-					)
-				)
-
 			if self.is_new() and series:
 				obj = NamingSeries(series)
 				prefix = obj.get_prefix()
@@ -822,8 +827,6 @@ class Item(Document):
 			"is_stock_item",
 			"has_serial_no",
 			"has_batch_no",
-			"has_variants",
-			"variant_of",
 		]
 		new_properties = [cstr(d) for d in frappe.db.get_value("Item", new_name, field_list)]
 
@@ -1176,6 +1179,24 @@ class Item(Document):
 			if flt(d.conversion_factor) <= 0:
 				frappe.throw(_("Row {0}: Conversion Factor must be greater than zero.").format(d.idx))
 
+	def validate_default_uoms(self):
+		if not frappe.get_single_value("Stock Settings", "allow_uom_with_conversion_rate_defined_in_item"):
+			return
+
+		allowed_uoms = get_allowed_uoms([self])[self.name]
+		for fieldname in ("sales_uom", "purchase_uom"):
+			uom = self.get(fieldname)
+			if uom and uom not in allowed_uoms:
+				frappe.throw(
+					_(
+						"{0} {1} has no conversion factor in this Item. Add it to the UOMs table, or disable {2} in Stock Settings."
+					).format(
+						_(self.meta.get_label(fieldname)),
+						bold(uom),
+						bold(_("Allow UOM with conversion rate defined in Item")),
+					)
+				)
+
 	def validate_attributes(self):
 		if not (self.has_variants or self.variant_of):
 			return
@@ -1231,6 +1252,30 @@ class Item(Document):
 
 		return get_values(self) != get_values(doc_before_save)
 
+	def validate_standard_cost_change(self):
+		"""Once stock exists, an item's valuation method cannot be switched to or from Standard
+		Cost — either change would leave existing stock valued on a basis the ledger never
+		recorded."""
+		if not self.is_standard_cost_valuation_change():
+			return
+
+		if self.stock_ledger_created():
+			frappe.throw(
+				_(
+					"Valuation Method cannot be changed to or from 'Standard Cost' for {0} because stock transactions already exist for it."
+				).format(frappe.bold(self.name))
+			)
+
+	def is_standard_cost_valuation_change(self):
+		"""True if this save switches the valuation method into or out of Standard Cost."""
+		if self.is_new() or not self.has_value_changed("valuation_method"):
+			return False
+
+		previous = self.get_doc_before_save()
+		was_standard = previous and previous.valuation_method == "Standard Cost"
+		is_standard = self.valuation_method == "Standard Cost"
+		return bool(was_standard or is_standard)
+
 	def cant_change(self):
 		if self.is_new():
 			return
@@ -1238,6 +1283,7 @@ class Item(Document):
 		restricted_fields = (
 			"has_serial_no",
 			"is_stock_item",
+			"is_customer_provided_item",
 			"valuation_method",
 			"has_batch_no",
 		)
@@ -1308,11 +1354,11 @@ class Item(Document):
 			not self.is_new()
 			and self._doc_before_save
 			and self.has_value_changed("valuation_method")
-			and self.valuation_method in ("FIFO", "LIFO")
+			and self.valuation_method in ("FIFO", "LIFO", "Standard Cost")
 		):
 			frappe.throw(
 				_(
-					"Valuation Method for Item {0} must be Moving Average because Serial No Wise Valuation is disabled. Enable Serial No Wise Valuation to use FIFO or LIFO."
+					"Valuation Method for Item {0} must be Moving Average because Serial No Wise Valuation is disabled. Enable Serial No Wise Valuation to use FIFO, LIFO or Standard Cost."
 				).format(frappe.bold(self.name)),
 				title=_("Invalid Valuation Method"),
 			)
@@ -1581,7 +1627,7 @@ def get_purchase_voucher_details(doctype, item_code, document_name=None):
 		query = query.select(parent_doc.transaction_date)
 		query = query.orderby(parent_doc.transaction_date, parent_doc.name, order=Order.desc)
 
-	return query.run(as_dict=1)
+	return query.limit(1).run(as_dict=1)
 
 
 def rebuild_bin_reservations(item_code, warehouse):
@@ -1757,6 +1803,70 @@ def get_uom_conv_factor(uom: str | None, stock_uom: str | None):
 		return flt(shared_target_match[0].value, frappe.get_precision("UOM Conversion Factor", "value"))
 
 
+def get_allowed_uoms(items: list) -> dict[str, dict[str, float]]:
+	"""Map items to the UOMs Stock Settings allows them, with conversion factors: the stock UOM, the
+	template's UOM conversions when both share a stock UOM, and the item's own. An Item document's own
+	conversions come from its unsaved rows."""
+	conversions = get_uom_conversions({item.name for item in items} | {item.variant_of for item in items})
+	allowed_uoms = {}
+	for item in items:
+		own = item.uoms if isinstance(item, Document) else conversions[item.name]
+		inherited = [row for row in conversions[item.variant_of] if row.stock_uom == item.stock_uom]
+		allowed_uoms[item.name] = {item.stock_uom: 1.0} | {
+			row.uom: row.conversion_factor for row in inherited + own if flt(row.conversion_factor) > 0
+		}
+
+	return allowed_uoms
+
+
+def get_uom_conversions(item_codes: set) -> defaultdict[str, list]:
+	item = frappe.qb.DocType("Item")
+	detail = frappe.qb.DocType("UOM Conversion Detail")
+	rows = (
+		frappe.qb.from_(detail)
+		.join(item)
+		.on(item.name == detail.parent)
+		.select(detail.parent, detail.uom, detail.conversion_factor, item.stock_uom)
+		.where((detail.parenttype == "Item") & detail.parent.isin(list(item_codes - {None})))
+		.orderby(detail.idx)
+		.run(as_dict=True)
+	)
+
+	conversions = defaultdict(list)
+	for row in rows:
+		conversions[row.parent].append(row)
+
+	return conversions
+
+
+def validate_item_uoms(rows: list) -> None:
+	if not frappe.get_single_value("Stock Settings", "allow_uom_with_conversion_rate_defined_in_item"):
+		return
+
+	rows = [row for row in rows if row.item_code and row.uom]
+	if not rows:
+		return
+
+	items = frappe.get_all(
+		"Item",
+		filters={"name": ["in", list({row.item_code for row in rows})]},
+		fields=["name", "stock_uom", "variant_of"],
+	)
+	allowed_uoms = get_allowed_uoms(items)
+	for row in rows:
+		if row.uom not in allowed_uoms.get(row.item_code, {}):
+			frappe.throw(
+				_(
+					"Row #{0}: UOM {1} has no conversion factor in Item {2}. Add it to the Item's UOMs table, or disable {3} in Stock Settings."
+				).format(
+					row.idx,
+					bold(row.uom),
+					bold(row.item_code),
+					bold(_("Allow UOM with conversion rate defined in Item")),
+				)
+			)
+
+
 @frappe.whitelist()
 def get_item_attribute(parent, attribute_value=""):
 	"""Used for providing auto-completions in child table."""
@@ -1811,6 +1921,32 @@ def validate_item_default_company_links(item_defaults: list[ItemDefault]) -> Non
 					)
 
 		validate_default_inventory_account(item_default)
+		validate_expense_pair_account_currency(item_default)
+
+
+def validate_expense_pair_account_currency(item_default: ItemDefault) -> None:
+	"""The expense pairs post the stock value in company currency, as the Company defaults do."""
+	company_currency = frappe.get_cached_value("Company", item_default.company, "default_currency")
+	for field in (
+		"purchase_expense_account",
+		"purchase_expense_contra_account",
+		"expenses_added_to_stock_account",
+		"expenses_added_to_stock_contra_account",
+	):
+		account = item_default.get(field)
+		if not account:
+			continue
+
+		if frappe.get_cached_value("Account", account, "account_currency") != company_currency:
+			frappe.throw(
+				_("Row #{0}: {1} {2} must be in the company currency {3}.").format(
+					item_default.idx,
+					_(item_default.meta.get_label(field)),
+					frappe.bold(account),
+					frappe.bold(company_currency),
+				),
+				title=_("Invalid Item Defaults"),
+			)
 
 
 def validate_default_inventory_account(item_default) -> None:

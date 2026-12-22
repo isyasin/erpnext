@@ -270,6 +270,27 @@ frappe.ui.form.on("BOM", {
 		frm.set_df_property("with_operations", "hidden", frm.doc.fg_based_operating_cost ? 1 : 0);
 	},
 
+	toggle_with_operations(frm) {
+		if (cint(frappe.boot.sysdefaults.enable_operations_and_job_cards)) {
+			return;
+		}
+
+		frm.toggle_enable("with_operations", frm.doc.with_operations);
+		frm.set_df_property(
+			"with_operations",
+			"description",
+			__("To use operations, enable {0} in {1}.", [
+				`<b>${__("Enable Operations & Job Cards")}</b>`,
+				frappe.utils.get_form_link(
+					"Manufacturing Settings",
+					"Manufacturing Settings",
+					true,
+					__("Manufacturing Settings")
+				),
+			])
+		);
+	},
+
 	onload_post_render: function (frm) {
 		frm.get_field("items").grid.set_multiple_add("item_code", "qty");
 	},
@@ -302,6 +323,7 @@ frappe.ui.form.on("BOM", {
 	refresh(frm) {
 		frm.toggle_enable("item", frm.doc.__islocal);
 
+		frm.trigger("toggle_with_operations");
 		frm.trigger("toggle_fields_for_semi_finished_goods");
 
 		frm.set_indicator_formatter("item_code", function (doc) {
@@ -323,10 +345,7 @@ frappe.ui.form.on("BOM", {
 			frm.add_custom_button(
 				__("Browse BOM"),
 				function () {
-					frappe.route_options = {
-						bom: frm.doc.name,
-					};
-					frappe.set_route("Tree", "BOM");
+					frappe.set_route("bom-browser", frm.doc.name);
 				},
 				__("Actions")
 			);
@@ -693,6 +712,7 @@ frappe.ui.form.on("BOM", {
 		// instead of keeping the old ones.
 		if (frm.doc.routing && frm.doc.with_operations) {
 			frappe.call({
+				type: "QUERY",
 				doc: frm.doc,
 				method: "get_routing",
 				freeze: true,
@@ -795,6 +815,11 @@ erpnext.bom.BomController = class BomController extends erpnext.TransactionContr
 			child.bom_no = "";
 		}
 
+		// the previous item's UOM does not apply to the new item
+		child.uom = "";
+		child.conversion_factor = 0;
+		child.stock_qty = 0;
+
 		if (doc.item == child.item_code) {
 			child.do_not_explode = 1;
 		}
@@ -861,6 +886,7 @@ var get_bom_material_detail = function (doc, cdt, cdn, secondary_items) {
 	var d = locals[cdt][cdn];
 	if (d.item_code) {
 		return frappe.call({
+			type: "QUERY",
 			doc: doc,
 			method: "get_bom_material_detail",
 			args: {
@@ -1224,6 +1250,7 @@ erpnext.bom.fetch_secondary_item_cost = function (doc, cdt, cdn) {
 
 	// not a doc method: its reply syncs back the row as sent, undoing later edits
 	frappe.call({
+		type: "GET",
 		method: "erpnext.manufacturing.doctype.bom.bom.get_secondary_item_valuation_rate",
 		args: args,
 		callback(r) {

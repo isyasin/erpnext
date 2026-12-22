@@ -136,6 +136,7 @@ frappe.ui.form.on("Bank Statement Import", {
 
 		frappe.call({
 			method: "erpnext.accounts.doctype.bank_statement_import.bank_statement_import.get_import_status",
+			type: "GET",
 			args: {
 				docname: frm.doc.name,
 			},
@@ -454,7 +455,7 @@ frappe.ui.form.on("Bank Statement Import", {
 					let column_number = `<span class="text-uppercase">${__("Column {0}", [
 						warning.col,
 					])}</span>`;
-					let column_header = columns[warning.col].header_title;
+					let column_header = frappe.utils.escape_html(columns[warning.col]?.header_title || "");
 					header = `${column_number} (${column_header})`;
 				}
 				return `
@@ -479,6 +480,7 @@ frappe.ui.form.on("Bank Statement Import", {
 	render_import_log(frm) {
 		frappe.call({
 			method: "erpnext.accounts.doctype.bank_statement_import.bank_statement_import.get_import_logs",
+			type: "GET",
 			args: {
 				docname: frm.doc.name,
 			},
@@ -513,7 +515,9 @@ frappe.ui.form.on("Bank Statement Import", {
 						} else {
 							let messages = JSON.parse(log.messages || "[]")
 								.map((m) => {
-									let title = m.title ? `<strong>${m.title}</strong>` : "";
+									let title = m.title
+										? `<strong>${frappe.utils.escape_html(m.title)}</strong>`
+										: "";
 									let message = m.message ? `<div>${m.message}</div>` : "";
 									return title + message;
 								})
@@ -525,7 +529,7 @@ frappe.ui.form.on("Bank Statement Import", {
 						</button>
 						<div class="collapse" id="${id}" style="margin-top: 15px;">
 							<div class="well">
-								<pre>${log.exception}</pre>
+								<pre>${frappe.utils.escape_html(log.exception || "")}</pre>
 							</div>
 						</div>`;
 						}
@@ -577,6 +581,7 @@ frappe.ui.form.on("Bank Statement Import", {
 
 		frappe.call({
 			method: "frappe.client.get_count",
+			type: "QUERY",
 			args: {
 				doctype: "Data Import Log",
 				filters: {

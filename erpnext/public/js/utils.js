@@ -310,6 +310,7 @@ $.extend(erpnext.utils, {
 		if (tc_name) {
 			return frappe.call({
 				method: "erpnext.setup.doctype.terms_and_conditions.terms_and_conditions.get_terms_and_conditions",
+				type: "QUERY",
 				args: {
 					template_name: tc_name,
 					doc: doc,
@@ -333,6 +334,7 @@ $.extend(erpnext.utils, {
 
 		frappe.call({
 			method: "erpnext.accounts.doctype.accounting_dimension.accounting_dimension.get_dimensions_for_user",
+			type: "GET",
 			callback: function (r) {
 				let accounting_dimensions = r.message[0];
 				accounting_dimensions.forEach((dimension) => {
@@ -358,6 +360,7 @@ $.extend(erpnext.utils, {
 
 		frappe.call({
 			method: "erpnext.stock.doctype.inventory_dimension.inventory_dimension.get_inventory_dimensions",
+			type: "GET",
 			callback: function (r) {
 				if (r.message && r.message.length) {
 					r.message.forEach((dimension) => {
@@ -586,6 +589,44 @@ $.extend(erpnext.utils, {
 			});
 		}
 	},
+
+	// round off flag of each tax withholding category, as last read from the server
+	tax_withholding_round_off: {},
+
+	set_withholding_amount: function (cdt, cdn) {
+		const category = frappe.get_doc(cdt, cdn).tax_withholding_category;
+		const round_off = erpnext.utils.tax_withholding_round_off;
+
+		const set_amount = () => {
+			const row = frappe.get_doc(cdt, cdn);
+			if (!row || row.docstatus) return;
+
+			const digits = round_off[category] ? 0 : precision("withholding_amount", row);
+			const withholding_amount = flt((row.taxable_amount * row.tax_rate) / 100, digits);
+			frappe.model.set_value(cdt, cdn, "withholding_amount", withholding_amount);
+		};
+
+		// set the amount at once, so that a save right after the edit does not send the old one
+		set_amount();
+		if (!category) return;
+
+		// a save waits for this call, and the callback runs before the save goes on
+		frappe.call({
+			method: "frappe.client.get_value",
+			args: {
+				doctype: "Tax Withholding Category",
+				filters: { name: category },
+				fieldname: "round_off_tax_amount",
+			},
+			callback: (r) => {
+				const flag = cint(r.message?.round_off_tax_amount);
+				if (flag === round_off[category]) return;
+
+				round_off[category] = flag;
+				set_amount();
+			},
+		});
+	},
 });
 
 erpnext.utils.select_alternate_items = function (opts) {
@@ -634,6 +675,7 @@ erpnext.utils.select_alternate_items = function (opts) {
 							if (item_code && warehouse) {
 								frappe.call({
 									method: "erpnext.stock.utils.get_latest_stock_qty",
+									type: "GET",
 									args: {
 										item_code: item_code,
 										warehouse: warehouse,
@@ -668,6 +710,7 @@ erpnext.utils.select_alternate_items = function (opts) {
 							if (item_code && warehouse) {
 								frappe.call({
 									method: "erpnext.stock.utils.get_latest_stock_qty",
+									type: "GET",
 									args: {
 										item_code: item_code,
 										warehouse: warehouse,
@@ -810,8 +853,7 @@ erpnext.utils.update_child_items = function (opts) {
 			fieldname: "item_code",
 			options: "Item",
 			in_list_view: 1,
-			read_only: 0,
-			disabled: 0,
+			read_only_depends_on: "eval:doc.docname",
 			label: __("Item Code"),
 			formatter: (value) => value,
 			get_query: function () {
@@ -827,11 +869,15 @@ erpnext.utils.update_child_items = function (opts) {
 						if (frm.doc.is_old_subcontracting_flow) {
 							filters = { is_sub_contracted_item: 1 };
 						} else {
-							filters = { is_stock_item: 0 };
+							filters = { is_purchase_item: 1, is_stock_item: 0 };
 						}
 					} else {
 						filters = { is_purchase_item: 1 };
 					}
+				} else if (frm.doc.doctype == "Quotation") {
+					filters = { is_sales_item: 1 };
+				} else if (frm.doc.doctype == "Supplier Quotation") {
+					filters = { is_purchase_item: 1 };
 				}
 				return {
 					query: "erpnext.controllers.queries.item_query",
@@ -866,7 +912,7 @@ erpnext.utils.update_child_items = function (opts) {
 								item_name: item_name,
 								bom_no: bom_no,
 								description: me.doc.description || description,
-								warehouse: me.doc.docname ? me.doc.warehouse : warehouse,
+								warehouse: warehouse,
 							});
 							dialog.fields_dict.trans_items.grid.refresh();
 						}
@@ -888,9 +934,14 @@ erpnext.utils.update_child_items = function (opts) {
 			read_only: 0,
 			label: __("UOM"),
 			reqd: 1,
+			get_query: (row) => ({
+				query: "erpnext.controllers.queries.get_item_uom_query",
+				filters: { item_code: row.item_code },
+			}),
 			onchange: function () {
 				frappe.call({
 					method: "erpnext.stock.get_item_details.get_conversion_factor",
+					type: "GET",
 					args: { item_code: this.doc.item_code, uom: this.value },
 					callback: (r) => {
 						if (!r.exc) {
@@ -1243,7 +1294,9 @@ frappe.form.link_formatters["Project"] = function (value, doc, df) {
  * @returns {string} - The link value with the added title.
  */
 function add_link_title(value, doc, df, title_field) {
-	const title_belongs_to_value = df.options !== df.parent || value === doc.name;
+	const title_belongs_to_value =
+		(df.options !== df.parent || value === doc.name) &&
+		!is_title_fetched_from_another_link(value, doc, df, title_field);
 	if (value && title_belongs_to_value && doc[title_field]) {
 		if (doc[title_field] !== value && doc[df.fieldname] === value) {
 			return value + ": " + doc[title_field];
@@ -1255,6 +1308,12 @@ function add_link_title(value, doc, df, title_field) {
 	} else {
 		return value;
 	}
+}
+
+// e.g. employee_name fetched from employee does not describe reports_to
+function is_title_fetched_from_another_link(value, doc, df, title_field) {
+	const fetch_from = frappe.meta.get_docfield(df.parent || doc.doctype, title_field)?.fetch_from;
+	return Boolean(fetch_from) && doc[fetch_from.split(".")[0]] !== value;
 }
 
 // add description on posting time
@@ -1287,6 +1346,7 @@ $(document).on("app_ready", function () {
 
 				frappe.call({
 					method: "erpnext.support.doctype.service_level_agreement.service_level_agreement.get_service_level_agreement_filters",
+					type: "GET",
 					args: {
 						doctype: frm.doc.doctype,
 						name: frm.doc.service_level_agreement,
@@ -1321,6 +1381,7 @@ $(document).on("app_ready", function () {
 				) {
 					frappe.call({
 						method: "frappe.client.get",
+						type: "GET",
 						args: {
 							doctype: "Service Level Agreement",
 							name: frm.doc.service_level_agreement,

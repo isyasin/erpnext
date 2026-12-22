@@ -2,19 +2,22 @@
 # License: GNU General Public License v3. See license.txt
 
 
-import re
 from datetime import date
 
 import frappe
 from frappe import _, bold
 from frappe.core.doctype.role.role import get_users
 from frappe.model.document import Document
-from frappe.query_builder.functions import Concat_ws, Min, Sum
+from frappe.model.naming import make_autoname
+from frappe.query_builder.functions import Min, Sum
 from frappe.utils import add_days, cint, flt, formatdate, get_datetime, getdate
 
 from erpnext.accounts.utils import get_fiscal_year
 from erpnext.controllers.item_variant import ItemTemplateCannotHaveStock
 from erpnext.stock.doctype.inventory_dimension.inventory_dimension import get_inventory_dimensions
+from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
+	get_legacy_serial_no_condition,
+)
 from erpnext.stock.doctype.serial_no.serial_no import get_serial_nos as get_parsed_serial_nos
 from erpnext.stock.serial_batch_bundle import SerialBatchBundle, get_serial_nos
 from erpnext.stock.stock_ledger import get_previous_sle
@@ -74,7 +77,6 @@ class StockLedgerEntry(Document):
 		stock_uom: DF.Link | None
 		stock_value: DF.Currency
 		stock_value_difference: DF.Currency
-		to_rename: DF.Check
 		valuation_rate: DF.Currency
 		voucher_detail_no: DF.Data | None
 		voucher_no: DF.DynamicLink | None
@@ -83,13 +85,9 @@ class StockLedgerEntry(Document):
 	# end: auto-generated types
 
 	def autoname(self):
-		"""
-		Temporarily name doc for fast insertion
-		name will be changed using autoname options (in a scheduled job)
-		"""
-		self.name = frappe.generate_hash(txt="", length=10)
-		if self.meta.autoname == "hash":
-			self.to_rename = 0
+		"""Hash even when a v11 Property Setter sets a series: a series locks its counter row on every insert."""
+		if self.meta.autoname != "hash":
+			self.name = make_autoname("hash", self.doctype)
 
 	def validate(self):
 		self.flags.ignore_submit_comment = True
@@ -125,7 +123,7 @@ class StockLedgerEntry(Document):
 		available_qty = self.get_available_qty_after_prev_transaction(dimensions)
 
 		diff = flt(available_qty + flt(self.actual_qty), flt_precision)  # qty after current transaction
-		if diff < 0 and abs(diff) > 0.0001:
+		if diff < 0:
 			self.throw_validation_error(diff, dimensions)
 
 		if not self.flags.defer_future_dimension_check:
@@ -146,7 +144,7 @@ class StockLedgerEntry(Document):
 	def validate_future_inventory_dimension_balance(self, balance, dimensions, precision):
 		for actual_qty in self.get_future_dimension_qty(dimensions):
 			balance = flt(balance + flt(actual_qty), precision)
-			if balance < 0 and abs(balance) > 0.0001:
+			if balance < 0:
 				self.throw_validation_error(balance, dimensions)
 
 	def get_available_qty_after_prev_transaction(self, dimensions):
@@ -260,11 +258,9 @@ class StockLedgerEntry(Document):
 		sle = frappe.qb.DocType("Stock Ledger Entry")
 		serial_entry = frappe.qb.DocType("Serial and Batch Entry")
 		dimension_fields = [sle[dimension.fieldname].as_(dimension.fieldname) for dimension in dimensions]
-		escaped_serial_nos = [re.escape(serial_no) for serial_no in serial_nos]
-		legacy_serial_pattern = r"[\n,][[:space:]]*(" + "|".join(escaped_serial_nos) + r")[[:space:]]*[\n,]"
 		legacy_serial_condition = (
 			sle.serial_and_batch_bundle.isnull() | (sle.serial_and_batch_bundle == "")
-		) & Concat_ws("", "\n", sle.serial_no, "\n").regexp(legacy_serial_pattern)
+		) & get_legacy_serial_no_condition(sle, serial_nos, r"[\n,][[:space:]]*({})[[:space:]]*[\n,]")
 
 		rows = (
 			frappe.qb.from_(sle)

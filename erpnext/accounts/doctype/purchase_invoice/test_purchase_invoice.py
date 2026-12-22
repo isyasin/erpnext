@@ -3,6 +3,7 @@
 
 
 import frappe
+from frappe.core.doctype.user_permission.test_user_permission import create_user
 from frappe.utils import add_days, cint, flt, getdate, nowdate, today
 
 import erpnext
@@ -771,7 +772,7 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 		pr = frappe.new_doc("Purchase Receipt")
 		pr.currency = "USD"
 		pr.company = "_Test Company with perpetual inventory"
-		pr.conversion_rate = (70,)
+		pr.conversion_rate = 80
 		pr.supplier = "_Test Supplier USD"
 		pr.append(
 			"items",
@@ -785,7 +786,7 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 		pr.submit()
 
 		pi = create_purchase_invoice(pr.name)
-		pi.conversion_rate = 80
+		pi.conversion_rate = 70
 		pi.credit_to = "_Test Payable USD - TCP1"
 		pi.insert()
 		pi.submit()
@@ -959,6 +960,41 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 				pi.name,
 			)
 		)
+
+	def test_set_advances_needs_read_permission_on_advance_vouchers(self):
+		from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_entry
+
+		payment_entry = create_payment_entry(paid_amount=500, save=True, submit=True)
+		invoice = {
+			"doctype": "Purchase Invoice",
+			"company": "_Test Company",
+			"supplier": "_Test Supplier",
+			"grand_total": 0,
+		}
+
+		for role in ("Purchase User", "Auditor"):
+			with self.set_user(create_user(f"advance-{frappe.scrub(role)}@example.com", role).name):
+				self.assertRaises(frappe.PermissionError, frappe.get_doc(dict(invoice)).set_advances)
+
+		with self.set_user(create_user("advance-accounts-user@example.com", "Accounts User").name):
+			purchase_invoice = frappe.get_doc(dict(invoice))
+			purchase_invoice.set_advances()
+
+		self.assertIn(payment_entry.name, [row.reference_name for row in purchase_invoice.advances])
+
+	def test_set_advances_rejects_credit_to_of_another_company(self):
+		invoice = frappe.get_doc(
+			{
+				"doctype": "Purchase Invoice",
+				"company": "_Test Company",
+				"supplier": "_Test Supplier",
+				"credit_to": "Creditors - TCP1",
+				"grand_total": 0,
+			}
+		)
+
+		with self.set_user(create_user("advance-accounts-user@example.com", "Accounts User").name):
+			self.assertRaisesRegex(frappe.ValidationError, "does not belong to company", invoice.set_advances)
 
 	@ERPNextTestSuite.change_settings("Accounts Settings", {"unlink_payment_on_cancellation_of_invoice": 1})
 	def test_invoice_with_advance_and_multi_payment_terms(self):
@@ -1980,6 +2016,7 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			return_against = None
 			project = None
 			get_transit_stock_value = PurchaseInvoice.get_transit_stock_value
+			get_stock_variance_account = PurchaseInvoice.get_stock_variance_account
 
 			def __init__(self, is_return, defaults):
 				self.is_return = is_return
@@ -2942,7 +2979,7 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			0,
 		)
 
-	def test_offsetting_entries_for_accounting_dimensions(self):
+	def make_branch_offset_invoice(self, **args):
 		from erpnext.accounts.doctype.account.test_account import create_account
 
 		create_account(
@@ -2957,6 +2994,7 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			{
 				"company": "_Test Company",
 				"reference_document": "Branch",
+				"automatically_post_balancing_accounting_entry": 1,
 				"offsetting_account": "Offsetting - _TC",
 			},
 		)
@@ -2973,14 +3011,17 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			company="_Test Company",
 			do_not_save=True,
 			do_not_submit=True,
-			rate=1000,
-			price_list_rate=1000,
 			qty=1,
+			**args,
 		)
 		pi.branch = branch1.branch
 		pi.items[0].branch = branch2.branch
 		pi.save()
 		pi.submit()
+		return pi, branch1, branch2
+
+	def test_offsetting_entries_for_accounting_dimensions(self):
+		pi, branch1, branch2 = self.make_branch_offset_invoice(rate=1000, price_list_rate=1000)
 
 		expected_gle = [
 			["_Test Account Cost for Goods Sold - _TC", 1000, 0.0, nowdate(), branch2.branch],
@@ -2997,6 +3038,36 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			voucher_type="Purchase Invoice",
 			additional_columns=["branch"],
 		)
+
+	def test_offsetting_entries_swap_transaction_currency_amounts(self):
+		pi, branch1, branch2 = self.make_branch_offset_invoice(
+			supplier="_Test Supplier USD",
+			credit_to="_Test Payable USD - _TC",
+			currency="USD",
+			conversion_rate=50,
+			rate=20,
+			price_list_rate=20,
+		)
+
+		offsets = frappe.get_all(
+			"GL Entry",
+			filters={"voucher_no": pi.name, "account": "Offsetting - _TC", "is_cancelled": 0},
+			fields=[
+				"branch",
+				"debit",
+				"credit",
+				"debit_in_transaction_currency",
+				"credit_in_transaction_currency",
+			],
+		)
+		offsets = {row.branch: row for row in offsets}
+
+		self.assertEqual(offsets[branch1.branch].debit, 1000)
+		self.assertEqual(offsets[branch1.branch].debit_in_transaction_currency, 20)
+		self.assertEqual(offsets[branch1.branch].credit_in_transaction_currency, 0)
+		self.assertEqual(offsets[branch2.branch].credit, 1000)
+		self.assertEqual(offsets[branch2.branch].credit_in_transaction_currency, 20)
+		self.assertEqual(offsets[branch2.branch].debit_in_transaction_currency, 0)
 
 	def test_repost_accounting_entries(self):
 		# update repost settings
@@ -3197,6 +3268,53 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 		self.assertEqual(booked_value[get_inventory_account(company, transit_warehouse)], -1000)
 		self.assertEqual(booked_value[get_inventory_account(company, to_warehouse)], 700)
 		self.assertEqual(booked_value[get_inventory_account(company, rejected_warehouse)], 300)
+
+	def test_internal_transfer_invoice_cannot_be_posted_before_sales_invoice(self):
+		from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_inter_company_purchase_invoice
+		from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
+		from erpnext.stock.doctype.item.test_item import make_item
+		from erpnext.stock.doctype.purchase_receipt.test_purchase_receipt import (
+			prepare_data_for_internal_transfer,
+		)
+		from erpnext.stock.doctype.stock_entry.test_stock_entry import make_stock_entry
+
+		prepare_data_for_internal_transfer()
+		item = make_item(properties={"is_stock_item": 1}).name
+		make_stock_entry(
+			item_code=item,
+			target="Stores - TCP1",
+			qty=7,
+			basic_rate=13.37,
+			posting_date=add_days(today(), -3),
+		)
+		si = create_sales_invoice(
+			company="_Test Company with perpetual inventory",
+			customer="_Test Internal Customer 2",
+			item_code=item,
+			qty=3,
+			warehouse="Stores - TCP1",
+			update_stock=1,
+			cost_center="Main - TCP1",
+			debit_to="Debtors - TCP1",
+			income_account="Sales - TCP1",
+			expense_account="Cost of Goods Sold - TCP1",
+			posting_date=add_days(today(), -1),
+			do_not_save=1,
+		)
+		si.posting_time = "10:30:00"
+		si.items[0].target_warehouse = "Work In Progress - TCP1"
+		si.submit()
+
+		pi = make_inter_company_purchase_invoice(si.name)
+		pi.update({"update_stock": 1, "set_posting_time": 1, "posting_date": add_days(today(), -2)})
+		pi.items[0].warehouse = "Finished Goods - TCP1"
+		pi.items[0].expense_account = "Cost of Goods Sold - TCP1"
+		self.assertRaisesRegex(frappe.ValidationError, "cannot be before", pi.save)
+
+		# received after the sale
+		pi.update({"posting_date": si.posting_date, "posting_time": "10:30:01"})
+		pi.submit()
+		self.assertEqual(pi.items[0].valuation_rate, 13.37)
 
 	def test_internal_transfer_invoice_with_rejected_batch_qty(self):
 		"""Batch material rejected on a stock updating internal transfer invoice gets its own package."""
@@ -4376,6 +4494,15 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 					"default_currency": "JPY",
 				}
 			).insert()
+		frappe.get_doc(
+			{
+				"doctype": "Currency Exchange",
+				"date": today(),
+				"from_currency": "JPY",
+				"to_currency": "INR",
+				"exchange_rate": 0.567,
+			}
+		).insert()
 
 		pi = make_purchase_invoice(
 			supplier="_Test Supplier JPY",
@@ -4706,6 +4833,99 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 		pi.submit()
 
 		self.assertEqual(pi.docstatus, 1)
+
+	@ERPNextTestSuite.change_settings("Accounts Settings", {"over_billing_allowance": 0})
+	@ERPNextTestSuite.change_settings(
+		"Buying Settings",
+		{
+			"maintain_same_rate": 0,
+			"set_landed_cost_based_on_purchase_invoice_rate": 1,
+			"bill_for_rejected_quantity_in_purchase_invoice": 0,
+		},
+	)
+	def test_receipt_over_billing_by_qty_when_landed_cost_follows_invoice_rate(self):
+		pr = make_purchase_receipt(qty=100, rate=50)
+		for qty in (25, 75):
+			pi = create_purchase_invoice_from_receipt(pr.name)
+			pi.items[0].qty = qty
+			pi.items[0].rate = 200
+			pi.submit()
+
+		pr.reload()
+		self.assertEqual(pr.status, "Completed")
+
+		extra_invoice = frappe.copy_doc(pi)
+		extra_invoice.items[0].qty = 100
+		self.assertRaisesRegex(frappe.ValidationError, "Cannot overbill", extra_invoice.submit)
+
+	@ERPNextTestSuite.change_settings("Accounts Settings", {"over_billing_allowance": 0})
+	@ERPNextTestSuite.change_settings(
+		"Buying Settings",
+		{
+			"maintain_same_rate": 0,
+			"set_landed_cost_based_on_purchase_invoice_rate": 1,
+			"bill_for_rejected_quantity_in_purchase_invoice": 1,
+		},
+	)
+	def test_qty_over_billing_counts_billed_rejected_qty(self):
+		pr = make_purchase_receipt(received_qty=100, qty=90, rejected_qty=10, rate=50)
+		pi = create_purchase_invoice_from_receipt(pr.name)
+		pi.submit()
+		self.assertEqual(pi.items[0].qty, 100)
+
+		extra_invoice = frappe.copy_doc(pi)
+		extra_invoice.items[0].qty = 50
+		self.assertRaisesRegex(frappe.ValidationError, "Cannot overbill", extra_invoice.submit)
+
+	@ERPNextTestSuite.change_settings("Accounts Settings", {"over_billing_allowance": 0})
+	@ERPNextTestSuite.change_settings(
+		"Buying Settings",
+		{
+			"maintain_same_rate": 0,
+			"set_landed_cost_based_on_purchase_invoice_rate": 1,
+			"bill_for_rejected_quantity_in_purchase_invoice": 0,
+		},
+	)
+	def test_non_updating_debit_note_gives_no_qty_billing_room(self):
+		from erpnext.accounts.doctype.purchase_invoice.purchase_invoice import make_debit_note
+
+		pr = make_purchase_receipt(qty=100, rate=50)
+		pi = create_purchase_invoice_from_receipt(pr.name)
+		pi.submit()
+
+		debit_note = make_debit_note(pi.name)
+		debit_note.items[0].qty = -20
+		debit_note.update_billed_amount_in_purchase_receipt = 0
+		debit_note.submit()
+
+		extra_invoice = frappe.copy_doc(pi)
+		extra_invoice.items[0].qty = 20
+		self.assertRaisesRegex(frappe.ValidationError, "Cannot overbill", extra_invoice.submit)
+
+	@ERPNextTestSuite.change_settings("Accounts Settings", {"over_billing_allowance": 0})
+	@ERPNextTestSuite.change_settings(
+		"Buying Settings",
+		{
+			"maintain_same_rate": 0,
+			"set_landed_cost_based_on_purchase_invoice_rate": 1,
+			"bill_for_rejected_quantity_in_purchase_invoice": 0,
+		},
+	)
+	def test_rate_only_debit_note_gives_no_qty_billing_room(self):
+		from erpnext.accounts.doctype.purchase_invoice.purchase_invoice import make_debit_note
+
+		pr = make_purchase_receipt(qty=100, rate=50)
+		pi = create_purchase_invoice_from_receipt(pr.name)
+		pi.submit()
+
+		debit_note = make_debit_note(pi.name)
+		debit_note.items[0].qty = -20
+		debit_note.items[0].rate = 5
+		debit_note.submit()
+
+		extra_invoice = frappe.copy_doc(pi)
+		extra_invoice.items[0].qty = 20
+		self.assertRaisesRegex(frappe.ValidationError, "Cannot overbill", extra_invoice.submit)
 
 	@ERPNextTestSuite.change_settings("Accounts Settings", {"over_billing_allowance": 0})
 	def test_non_stock_item_over_billing_against_po_is_blocked(self):

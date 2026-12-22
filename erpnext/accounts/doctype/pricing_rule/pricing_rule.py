@@ -749,7 +749,10 @@ def apply_price_discount_rule(pricing_rule, item_details, args):
 				}
 			)
 			item_details.has_pricing_rule_for_rate = True
-		item_details.update({"discount_percentage": 0.0, "discount_amount": 0.0})
+		item_details.discount_percentage = 0.0
+		# keep a discount the user typed; drop only the one carried from the last purchase
+		if args.get("has_last_purchase_discount"):
+			item_details.discount_amount = 0.0
 
 	discount_rate = flt(item_details.get("price_list_rate", args.price_list_rate))
 	if item_details.get("margin_type") == "Percentage":
@@ -839,7 +842,9 @@ def reset_pricing_rule_details(pricing_rules, item_details, item_code=None, rate
 			if pricing_rule.margin_type in ["Percentage", "Amount"]:
 				item_details.margin_rate_or_amount = 0.0
 				item_details.margin_type = None
-		elif pricing_rule.get("free_item") and not pricing_rule.get("dont_enforce_free_item_qty"):
+		elif (pricing_rule.get("free_item") or pricing_rule.get("same_item")) and not pricing_rule.get(
+			"dont_enforce_free_item_qty"
+		):
 			item_details.remove_free_item = (
 				item_code if pricing_rule.get("same_item") else pricing_rule.get("free_item")
 			)

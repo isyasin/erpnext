@@ -1,8 +1,7 @@
 erpnext.PointOfSale.PastOrderSummary = class {
-	constructor({ wrapper, settings, events }) {
+	constructor({ wrapper, events }) {
 		this.wrapper = wrapper;
 		this.events = events;
-		this.print_receipt_on_order_complete = settings.print_receipt_on_order_complete;
 
 		this.init_component();
 	}
@@ -127,6 +126,7 @@ erpnext.PointOfSale.PastOrderSummary = class {
 		async function get_returned_qty() {
 			const r = await frappe.call({
 				method: "erpnext.controllers.sales_and_purchase_return.get_invoice_item_returned_qty",
+				type: "GET",
 				args: {
 					doctype: doc.doctype,
 					invoice: doc.name,
@@ -405,14 +405,13 @@ erpnext.PointOfSale.PastOrderSummary = class {
 		const condition_btns_map = this.get_condition_btn_map(after_submission);
 
 		this.add_summary_btns(condition_btns_map);
-
-		if (after_submission && this.print_receipt_on_order_complete) {
-			this.print_receipt();
-		}
 	}
 
 	attach_document_info(doc) {
-		frappe.db.get_value("Customer", this.doc.customer, "email_id").then(({ message }) => {
+		this.customer_email = "";
+		frappe.db.get_value("Customer", doc.customer, "email_id").then(({ message }) => {
+			// a later summary replaced this one while the lookup ran
+			if (this.doc !== doc) return;
 			this.customer_email = message.email_id || "";
 			const upper_section_dom = this.get_upper_section_html(doc);
 			this.$upper_section.html(upper_section_dom);
@@ -480,6 +479,7 @@ erpnext.PointOfSale.PastOrderSummary = class {
 	async is_invoice_returnable(doctype, invoice) {
 		const r = await frappe.call({
 			method: "erpnext.controllers.sales_and_purchase_return.is_invoice_returnable",
+			type: "GET",
 			args: {
 				doctype: doctype,
 				invoice: invoice,

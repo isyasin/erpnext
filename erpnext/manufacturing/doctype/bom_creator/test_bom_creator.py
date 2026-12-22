@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import frappe
 
+from erpnext.manufacturing.doctype.bom.test_bom import operations_and_job_cards_disabled
 from erpnext.manufacturing.doctype.bom_creator.bom_csv_file import read_bom_csv_file
 from erpnext.manufacturing.doctype.bom_creator.item_matcher import ItemMatcher
 from erpnext.manufacturing.doctype.bom_creator.step_file import read_step_file
@@ -30,6 +31,22 @@ BICYCLE_LINKS = [
 
 
 class TestBOMCreator(ERPNextTestSuite):
+	def test_changed_part_item_resets_uom_and_bom(self):
+		design = make_mapped_design()
+		part = [row for row in design.items if row.item_code][-1]
+		boxed_item = make_boxed_item(12)
+		bom_no = make_test_bom(boxed_item, 1, {part.item_code: 1})
+		part.update({"item_code": boxed_item, "uom": "Box", "bom_no": bom_no, "do_not_explode": 0})
+		design.save()
+
+		part.item_code = make_boxed_item(6)
+		design.save()
+		self.assertEqual((part.uom, part.conversion_factor, part.bom_no), ("Box", 6, None))
+
+		part.item_code = make_item(properties={"is_stock_item": 1, "stock_uom": "Kg"}).name
+		design.save()
+		self.assertEqual((part.uom, part.conversion_factor, part.stock_qty), ("Kg", 1, part.qty))
+
 	def test_step_file_gives_assembly_tree_with_quantities(self):
 		design = read_step_file(make_step_content(BICYCLE_PRODUCTS, BICYCLE_LINKS))
 
@@ -812,6 +829,43 @@ class TestBOMCreator(ERPNextTestSuite):
 		self.assertEqual([row.operation for row in bom.operations], ["_Test Operation 1"])
 		self.assertEqual(bom.items[0].operation, "_Test Operation 1")
 
+	def test_new_design_with_operations_needs_operations_enabled(self):
+		routing = create_routing(
+			routing_name="_Test Creator Routing",
+			operations=[
+				{"operation": "_Test Operation 1", "workstation": "_Test Workstation 1", "time_in_mins": 10}
+			],
+		)
+		part_with_operation = {"item_code": "_Test Item", "qty": 1, "operation": "_Test Operation 1"}
+		kit = make_item("_Test Creator Phantom Kit", {"is_stock_item": 0}).name
+
+		with operations_and_job_cards_disabled():
+			for values in (
+				{"track_semi_finished_goods": 1},
+				{"routing": routing.name},
+				{"items": [part_with_operation]},
+			):
+				with self.subTest(values=values):
+					self.assertRaisesRegex(
+						frappe.ValidationError, "Enable Operations & Job Cards", make_bom_creator, **values
+					)
+
+			make_bom_creator(items=[{"item_code": "_Test Item", "qty": 1}])
+			make_bom_creator(item_code=kit, is_phantom=1, items=[part_with_operation])
+
+	def test_design_with_operations_saves_after_operations_disabled(self):
+		design = make_bom_creator(
+			items=[{"item_code": "_Test Item", "qty": 1, "operation": "_Test Operation 1"}]
+		)
+
+		with operations_and_job_cards_disabled():
+			design.save()
+			design.items[0].operation = None
+			design.save()
+
+			design.items[0].operation = "_Test Operation 1"
+			self.assertRaisesRegex(frappe.ValidationError, "Enable Operations & Job Cards", design.save)
+
 	def test_boms_are_created_in_the_background_from_the_saved_creator(self):
 		from frappe.handler import run_doc_method
 
@@ -1196,6 +1250,19 @@ def make_mapped_design(produce_item_at_each_operation: bool = False):
 
 	design.save()
 	return design
+
+
+def make_boxed_item(units_per_box: float) -> str:
+	return make_item(
+		properties={
+			"is_stock_item": 1,
+			"stock_uom": "Nos",
+			"uoms": [
+				{"uom": "Nos", "conversion_factor": 1},
+				{"uom": "Box", "conversion_factor": units_per_box},
+			],
+		}
+	).name
 
 
 def make_test_bom(item_code: str, quantity: float, materials: dict, boms: dict | None = None) -> str:
